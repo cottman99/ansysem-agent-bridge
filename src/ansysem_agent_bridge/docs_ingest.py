@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from eda_bridge_runtime.build_lock import build_lock
+from eda_bridge_runtime.html_utils import html_to_markdown
 
 from .config import agent_home
 
@@ -64,8 +65,12 @@ def clean_source(path: Path):
     raw = path.read_text(encoding="utf-8", errors="replace")
     suffix = path.suffix.lower()
     if suffix in {".html", ".htm"}:
-        import html2text
-        from bs4 import BeautifulSoup
+        try:
+            import html2text
+            from bs4 import BeautifulSoup
+        except ImportError:
+            _, _, markdown = html_to_markdown(raw, skip_internal_links=False)
+            return markdown, "official_document"
 
         soup = BeautifulSoup(raw, "html.parser")
         body = (
