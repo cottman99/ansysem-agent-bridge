@@ -1101,6 +1101,7 @@ class _AnsysAdapterBase:
                         pass
 
         return {
+            "status": "passed",
             "version": version,
             "active_session": {
                 "profile": request.target.get("profile"),
@@ -1186,6 +1187,7 @@ class _AnsysAdapterBase:
                 admission=context.admission if context is not None else None,
             )
             return {
+                "status": "passed",
                 "state": "passed",
                 "patch_id": patch_id,
                 "workspace": str(output_path),
@@ -1219,7 +1221,10 @@ class _AnsysAdapterBase:
         job = imports["JobStore"](default_jobs_path()).get(str(request.payload["job_id"]))
         result_envelope = job.get("result") or {}
         inner_data = ((result_envelope.get("result") or {}).get("data")) or {}
+        if isinstance(inner_data.get("bridge"), dict):
+            inner_data = inner_data["bridge"]
         return {
+            "status": "passed",
             "job_id": job["job_id"],
             "state": job["state"],
             "diff_summary": inner_data.get("diff_summary"),
