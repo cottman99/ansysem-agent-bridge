@@ -119,6 +119,10 @@ _OPERATIONS = {
     "workspace.reconcile": {"handler": "_execute_workspace_reconcile", "mutates": True},
     "workspace.rollback": {"handler": "_execute_workspace_rollback", "mutates": True},
     "workspace.status": {"handler": "_execute_workspace_status", "mutates": False},
+    "vnext.context": {"handler": "_execute_vnext_context", "mutates": False},
+    "vnext.run": {"handler": "_execute_vnext_run", "mutates": True},
+    "vnext.rollback": {"handler": "_execute_vnext_rollback", "mutates": True},
+    "vnext.job_status": {"handler": "_execute_vnext_job_status", "mutates": False},
 }
 
 _CERTIFIED_WORKFLOWS = {"layout.build", "layout.solve", "model.apply"}
@@ -1064,6 +1068,171 @@ class _AnsysAdapterBase:
             retain_candidate=bool(request.payload.get("retain_candidate")),
         )
 
+    def _execute_vnext_context(self, request, context=None):
+        del context
+        import json
+
+        version = ""
+        try:
+            inst = select_installation(request.target.get("version"))
+            version = str(inst.version or "")
+        except Exception:
+            version = ""
+
+        staging_path = agent_home() / "runtime" / "vnext-staging.json"
+        staged_batch = None
+        if staging_path.is_file():
+            try:
+                staged_batch = json.loads(staging_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                staged_batch = None
+
+        fingerprints: dict[str, str] = {}
+        if isinstance(staged_batch, dict):
+            for group in staged_batch.get("groups") or []:
+                ws = str(group.get("workspace") or "").strip()
+                cv = str(group.get("cellview") or "").strip()
+                if ws and Path(ws).exists():
+                    try:
+                        from .project_bundle import bundle_content_sha256
+
+                        fingerprints[f"{ws}|{cv}"] = "sha256:" + bundle_content_sha256(Path(ws))
+                    except Exception:
+                        pass
+
+        return {
+            "version": version,
+            "active_session": {
+                "profile": request.target.get("profile"),
+                "display": request.target.get("display") or os.environ.get("DISPLAY"),
+                "version": version,
+            },
+            "fingerprints": fingerprints,
+            "staged_batch": staged_batch,
+        }
+
+    def _execute_vnext_run(self, request, context=None):
+        mode = str(request.payload.get("mode") or "")
+        code = str(request.payload.get("code") or "")
+        validate_code = request.payload.get("validate_code")
+        summary = str(request.payload.get("summary") or request.purpose)
+        patch_id = str(request.payload.get("patch_id") or f"vnext-{request.run_id[-12:]}")
+        workspace = request.payload.get("workspace")
+        cellview = str(request.payload.get("cellview") or "").strip()
+
+        if mode == "copy_solve":
+            if not workspace:
+                raise ValueError("AnsysEM copy_solve requires a workspace/project path (.aedt or .aedb)")
+            source = Path(str(workspace)).expanduser().resolve()
+            inst = select_installation(request.target.get("version"))
+            version = str(inst.version)
+            is_edb = source.suffix.lower() == ".aedb"
+            if is_edb:
+                runtime_name = "ansys.pyedb"
+                exec_mode = "offline"
+                resource_kind = "aedb-directory"
+                output_path = source.parent / f"{source.stem}_{patch_id}.aedb"
+                from .native_program import _fingerprint
+
+                src_fp = _fingerprint(source, resource_kind)
+                selectors = {"version": version}
+            else:
+                runtime_name = "ansys.pyaedt.hfss3dlayout"
+                exec_mode = "background"
+                resource_kind = "aedt-project"
+                output_path = source.parent / f"{source.stem}_{patch_id}.aedt"
+                from .project_bundle import bundle_content_sha256
+
+                src_fp = bundle_content_sha256(source)
+                design_name = cellview.split(":", 1)[-1] if ":" in cellview else (cellview or "HFSS3DLayout1")
+                selectors = {"version": version, "design": design_name}
+
+            val_source = (
+                str(validate_code)
+                if isinstance(validate_code, str) and validate_code.strip()
+                else "def validate(api, context):\n    return {'status': 'passed'}\n"
+            )
+            plan = {
+                "schema_version": "eda.native-program/v1",
+                "runtime": runtime_name,
+                "mode": exec_mode,
+                "effect": "mutate",
+                "program": {"language": "python", "source": code},
+                "scope": {
+                    "resource_kind": resource_kind,
+                    "selectors": selectors,
+                    "read_paths": [str(source)],
+                    "write_paths": [str(output_path)],
+                    "artifacts": [],
+                },
+                "transaction": {
+                    "strategy": "adapter_staging",
+                    "source_fingerprints": {str(source): src_fp},
+                    "fresh_reopen": True,
+                    "promotion": "on_validation",
+                },
+                "validation": {
+                    "program": {"language": "python", "source": val_source},
+                    "required_artifacts": [],
+                },
+                "limits": {
+                    "timeout_seconds": int(request.payload.get("wait_seconds") or 1800),
+                    "max_output_bytes": 1048576,
+                },
+            }
+            result = execute_native_program(
+                plan,
+                redact_paths=False,
+                admission=context.admission if context is not None else None,
+            )
+            return {
+                "state": "passed",
+                "patch_id": patch_id,
+                "workspace": str(output_path),
+                "diff_summary": summary,
+                "rollback_mode": "none",
+                "rollback_ready": False,
+                "program_result": result.get("program_result"),
+                "validation_result": result.get("validation_result"),
+                "metrics": (result.get("validation_result") or {}).get("metrics")
+                or (result.get("program_result") or {}).get("metrics"),
+                "evidence_paths": [str(output_path)],
+            }
+
+        if mode == "live_patch":
+            raise ValueError(
+                "AnsysEM arbitrary Python live_patch is disabled without an explicit inverse contract; "
+                "use mode='copy_solve' for protected HFSS/PyEDB execution."
+            )
+        raise ValueError(f"Unsupported AnsysEM vnext.run mode: {mode!r}")
+
+    def _execute_vnext_rollback(self, request, context=None):
+        del context
+        raise ValueError(
+            f"AnsysEM job {request.payload.get('job_id')} has no automatic rollback; "
+            "use copy_solve outputs to protect source projects."
+        )
+
+    def _execute_vnext_job_status(self, request, context=None):
+        del context
+        imports = _runtime_imports()
+        job = imports["JobStore"](default_jobs_path()).get(str(request.payload["job_id"]))
+        result_envelope = job.get("result") or {}
+        inner_data = ((result_envelope.get("result") or {}).get("data")) or {}
+        return {
+            "job_id": job["job_id"],
+            "state": job["state"],
+            "diff_summary": inner_data.get("diff_summary"),
+            "metrics": inner_data.get("metrics"),
+            "artifacts": (result_envelope.get("result") or {}).get("artifacts", []),
+            "evidence_paths": inner_data.get("evidence_paths") or [],
+            "program_result": inner_data.get("program_result"),
+            "validation_result": inner_data.get("validation_result"),
+            "rollback_mode": inner_data.get("rollback_mode", "none"),
+            "rollback_ready": bool(inner_data.get("rollback_ready", False)),
+            "error": result_envelope.get("error"),
+        }
+
 
 def build_runtime(ledger_path: str | Path):
     imports = _runtime_imports()
@@ -1115,6 +1284,9 @@ class DurableAnsysService(DurableService):
                 "runtime.run_receipt",
                 "design.live_patch",
                 "design.live_finalize",
+                "vnext.context",
+                "vnext.rollback",
+                "vnext.job_status",
             }
             or request.operation.startswith(("docs.", "experience."))
         )
