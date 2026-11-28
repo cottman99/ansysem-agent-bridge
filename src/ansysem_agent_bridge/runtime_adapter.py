@@ -1131,7 +1131,7 @@ class _AnsysAdapterBase:
             if is_edb:
                 runtime_name = "ansys.pyedb"
                 exec_mode = "offline"
-                resource_kind = "aedb-directory"
+                resource_kind = "edb-database"
                 output_path = source.parent / f"{source.stem}_{patch_id}.aedb"
                 from .native_program import _fingerprint
 

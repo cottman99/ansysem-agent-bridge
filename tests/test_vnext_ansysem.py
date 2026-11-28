@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-from ansysem_agent_bridge.runtime_adapter import DurableAnsysService, _OPERATIONS, _AnsysAdapterBase
 from eda_bridge_runtime.protocol import RequestEnvelope
+
+from ansysem_agent_bridge.runtime_adapter import (
+    _OPERATIONS,
+    DurableAnsysService,
+    _AnsysAdapterBase,
+)
 
 
 def test_ansysem_vnext_operations_registered_and_detach_policy() -> None:
@@ -34,7 +39,11 @@ def test_ansysem_vnext_honestly_refuses_arbitrary_live_patch() -> None:
         purpose="Attempt live patch",
         target={"eda": "ansys-electronics-desktop"},
         operation="vnext.run",
-        payload={"mutating": True, "mode": "live_patch", "code": "def run(api, context): return {}"},
+        payload={
+            "mutating": True,
+            "mode": "live_patch",
+            "code": "def run(api, context): return {}",
+        },
         idempotency_key="k2",
     )
     try:
