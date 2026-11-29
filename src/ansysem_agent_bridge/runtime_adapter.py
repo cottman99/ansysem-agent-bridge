@@ -665,7 +665,7 @@ class _AnsysAdapterBase:
 
             return describe(
                 str(request.payload.get("query") or ""),
-                sdk=str(request.payload.get("sdk", "pyaedt")),
+                sdk=str(request.payload.get("sdk") or "all"),
                 limit=int(request.payload.get("limit", 6)),
             )
         explicit_root = self._value(request, "docs_root")
