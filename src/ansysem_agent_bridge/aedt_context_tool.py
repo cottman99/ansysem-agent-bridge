@@ -26,6 +26,245 @@ def _context_root() -> Path:
     return path
 
 
+def vnext_staging_path() -> Path:
+    path = agent_home() / "runtime" / "vnext-staging.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _load_vnext_batch(path: Path | None = None) -> dict[str, Any]:
+    target = path or vnext_staging_path()
+    if target.is_file():
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("groups"), list):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {
+        "schema_version": 1,
+        "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
+        "state": "staging",
+        "groups": [],
+        "updated_at": _utc_now(),
+    }
+
+
+def _group_label_for_index(idx: int) -> str:
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    letter = letters[idx] if idx < len(letters) else f"G{idx + 1}"
+    return f"{letter}组"
+
+
+def format_vnext_batch_clipboard(batch: dict[str, Any]) -> str:
+    """Format a compact, pasteable summary for Codex CLI / Claude Code / offline web LLMs."""
+    groups = batch.get("groups") or []
+    if not groups:
+        return ""
+    lines = [f"[EDA Staged Batch {batch.get('batch_id', '')} | Ansys AEDT]"]
+    for g in groups:
+        sel = g.get("selection") or []
+        names = [str(s.get("name") or s.get("id") or s.get("path") or "") for s in sel[:6]]
+        sel_str = ", ".join(n for n in names if n) or "active design"
+        note = str(g.get("note") or "").strip()
+        line = f"- {g.get('label', 'Group')} ({g.get('cellview', '')} [{sel_str}])"
+        if note:
+            line += f": {note}"
+        lines.append(line)
+    lines.append("(Call eda.context to inspect exact objects & bundle SHA-256 fingerprints.)")
+    return "\n".join(lines)
+
+
+def stage_selection_to_vnext(
+    identity: dict[str, Any],
+    *,
+    note: str = "",
+    dispatch: bool = False,
+    clear: bool = False,
+    staging_path: Path | None = None,
+) -> dict[str, Any]:
+    """Append an AEDT canvas/tree selection group into vnext-staging.json for SSE/MCP sync."""
+    target = staging_path or vnext_staging_path()
+    if clear:
+        empty = {
+            "schema_version": 1,
+            "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
+            "state": "staging",
+            "groups": [],
+            "updated_at": _utc_now(),
+        }
+        _write_private_json(target, empty)
+        return empty
+
+    batch = _load_vnext_batch(target)
+    if batch.get("state") in {"dispatched", "consumed"}:
+        batch = {
+            "schema_version": 1,
+            "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
+            "state": "staging",
+            "groups": [],
+            "updated_at": _utc_now(),
+        }
+
+    sel = identity.get("selection") or {}
+    items: list[dict[str, Any]] = []
+    if isinstance(sel.get("hierarchy"), list) and sel["hierarchy"]:
+        for name in sel["hierarchy"][:32]:
+            items.append({"name": str(name), "type": "canvas_object"})
+    elif isinstance(sel.get("objects"), list) and sel["objects"]:
+        for name in sel["objects"][:32]:
+            items.append({"name": str(name), "type": "canvas_object"})
+    elif isinstance(sel.get("items"), list) and sel["items"]:
+        for item in sel["items"][:32]:
+            items.append({"name": str(item.get("name") or ""), "path": item.get("path")})
+    elif isinstance(sel.get("path"), list) and sel["path"]:
+        items.append({"name": str(sel["path"][-1]), "path": list(sel["path"])})
+
+    binding = _content_binding(identity)
+    fp = f"sha256:{binding['bundle_sha256']}" if binding and binding.get("bundle_sha256") else ""
+    cellview = ":".join(
+        p for p in (str(identity.get("project_name") or ""), str(identity.get("design") or "")) if p
+    )
+    groups = list(batch.get("groups") or [])
+    group_idx = len(groups)
+    gid_hash = hashlib.sha256((_utc_now() + cellview).encode()).hexdigest()[:8]
+    group = {
+        "group_id": f"grp_{group_idx + 1}_{gid_hash}",
+        "label": _group_label_for_index(group_idx),
+        "eda": "ansysem",
+        "workspace": str(identity.get("project") or ""),
+        "cellview": cellview,
+        "cellview_fingerprint": fp,
+        "selection": items,
+        "note": str(note or "").strip(),
+        "created_at": _utc_now(),
+    }
+    groups.append(group)
+    batch["groups"] = groups
+    batch["state"] = "dispatched" if dispatch else "staging"
+    batch["updated_at"] = _utc_now()
+    _write_private_json(target, batch)
+    return batch
+
+
+def _show_aedt_staging_popover(
+    identity: dict[str, Any], *, staging_path: Path | None = None
+) -> dict[str, Any] | None:
+    """Cursor-anchored stdlib tkinter popover matching ADS Ctrl+Shift+A multi-group UX."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    cur_batch = _load_vnext_batch(staging_path)
+    staged_n = (
+        len(cur_batch.get("groups") or [])
+        if cur_batch.get("state") == "staging"
+        else 0
+    )
+    label = _group_label_for_index(staged_n)
+    sel = identity.get("selection") or {}
+    objs = sel.get("hierarchy") or sel.get("objects") or []
+    cellview = ":".join(
+        p for p in (str(identity.get("project_name") or ""), str(identity.get("design") or "")) if p
+    )
+    summary = (
+        f"{len(objs)} selected ({', '.join(str(x) for x in objs[:3])}) · {cellview}"
+        if objs
+        else f"active design · {cellview}"
+    )
+
+    root = tk.Tk()
+    root.title(f"EDA vNext · {label}")
+    root.attributes("-topmost", True)
+    px, py = root.winfo_pointerxy()
+    root.geometry(f"430x190+{px + 14}+{py + 14}")
+    root.minsize(380, 175)
+
+    frame = ttk.Frame(root, padding=12)
+    frame.pack(fill="both", expand=True)
+
+    hdr = ttk.Frame(frame)
+    hdr.pack(fill="x", pady=(0, 6))
+    ttk.Label(hdr, text=f"{label} · {summary}", wraplength=320).pack(side="left", anchor="w")
+    ttk.Label(hdr, text=f"已暂存 {staged_n} 组").pack(side="right", anchor="e")
+
+    text = tk.Text(frame, height=4, wrap="word")
+    text.pack(fill="both", expand=True, pady=(0, 8))
+    text.focus_set()
+
+    outcome: dict[str, Any] = {"action": None, "note": ""}
+
+    def _finish(act: str) -> None:
+        outcome["action"] = act
+        outcome["note"] = text.get("1.0", "end").strip()
+        root.destroy()
+
+    def _on_key(ev: Any) -> str | None:
+        if ev.keysym == "Escape":
+            _finish("cancel")
+            return "break"
+        if ev.keysym in ("Return", "KP_Enter"):
+            if ev.state & 0x4:  # Control
+                _finish("dispatch")
+                return "break"
+            if ev.state & 0x1:  # Shift -> newline
+                return None
+            _finish("stage")
+            return "break"
+        return None
+
+    text.bind("<KeyPress>", _on_key)
+
+    btns = ttk.Frame(frame)
+    btns.pack(fill="x")
+    if staged_n > 0:
+        ttk.Button(btns, text="清空队列", command=lambda: _finish("clear")).pack(side="left")
+    ttk.Button(btns, text="提交全部 (Ctrl+Enter)", command=lambda: _finish("dispatch")).pack(
+        side="right"
+    )
+    ttk.Button(btns, text="暂存本组 (Enter)", command=lambda: _finish("stage")).pack(
+        side="right", padx=6
+    )
+    ttk.Button(btns, text="取消 (Esc)", command=lambda: _finish("cancel")).pack(side="right")
+
+    root.mainloop()
+    act = outcome["action"]
+    if act == "clear":
+        return stage_selection_to_vnext(identity, clear=True, staging_path=staging_path)
+    if act == "stage":
+        return stage_selection_to_vnext(
+            identity, note=outcome["note"], dispatch=False, staging_path=staging_path
+        )
+    if act == "dispatch":
+        batch = stage_selection_to_vnext(
+            identity, note=outcome["note"], dispatch=True, staging_path=staging_path
+        )
+        clip = format_vnext_batch_clipboard(batch)
+        if clip:
+            with suppress(Exception):
+                _copy_text(clip)
+        return batch
+    return None
+
+
+def stage_context(
+    *, show_popover: bool = True, note: str = "", dispatch: bool = False
+) -> dict[str, Any] | None:
+    identity = _desktop_identity()
+    identity = _choose_tree_item(identity)
+    if identity is None:
+        return None
+    store_context(identity, make_current=False)
+    if show_popover:
+        return _show_aedt_staging_popover(identity)
+    batch = stage_selection_to_vnext(identity, note=note, dispatch=dispatch)
+    if dispatch:
+        clip = format_vnext_batch_clipboard(batch)
+        if clip:
+            with suppress(Exception):
+                _copy_text(clip)
+    return batch
+
+
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -459,6 +698,8 @@ def _prepare_button_process(action: str) -> None:
 
 def main(action: str) -> Any:
     _prepare_button_process(action)
+    if action == "stage":
+        return stage_context(show_popover=True)
     if action == "copy":
         return capture_context()
     if action == "use-current":
