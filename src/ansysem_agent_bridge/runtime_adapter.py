@@ -1077,7 +1077,15 @@ class _AnsysAdapterBase:
             inst = select_installation(request.target.get("version"))
             version = str(inst.version or "")
         except Exception:
-            version = ""
+            try:
+                from .discovery import discover_installations
+
+                found = discover_installations()
+                preferred = next((x for x in found if getattr(x, "executable", None)), None)
+                chosen = preferred or (found[0] if found else None)
+                version = str(getattr(chosen, "version", "") or "")
+            except Exception:
+                version = ""
 
         staging_path = agent_home() / "runtime" / "vnext-staging.json"
         staged_batch = None
@@ -1123,7 +1131,9 @@ class _AnsysAdapterBase:
 
         if mode == "copy_solve":
             if not workspace:
-                raise ValueError("AnsysEM copy_solve requires a workspace/project path (.aedt or .aedb)")
+                raise ValueError(
+                    "AnsysEM copy_solve requires a workspace/project path (.aedt or .aedb)"
+                )
             source = Path(str(workspace)).expanduser().resolve()
             inst = select_installation(request.target.get("version"))
             version = str(inst.version)
@@ -1145,7 +1155,11 @@ class _AnsysAdapterBase:
                 from .project_bundle import bundle_content_sha256
 
                 src_fp = bundle_content_sha256(source)
-                design_name = cellview.split(":", 1)[-1] if ":" in cellview else (cellview or "HFSS3DLayout1")
+                design_name = (
+                    cellview.split(":", 1)[-1]
+                    if ":" in cellview
+                    else (cellview or "HFSS3DLayout1")
+                )
                 selectors = {"version": version, "design": design_name}
 
             val_source = (
@@ -1203,8 +1217,8 @@ class _AnsysAdapterBase:
 
         if mode == "live_patch":
             raise ValueError(
-                "AnsysEM arbitrary Python live_patch is disabled without an explicit inverse contract; "
-                "use mode='copy_solve' for protected HFSS/PyEDB execution."
+                "AnsysEM arbitrary Python live_patch is disabled without an explicit inverse "
+                "contract; use mode='copy_solve' for protected HFSS/PyEDB execution."
             )
         raise ValueError(f"Unsupported AnsysEM vnext.run mode: {mode!r}")
 
