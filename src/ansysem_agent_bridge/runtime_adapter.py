@@ -124,6 +124,7 @@ _OPERATIONS = {
     "workspace.rollback": {"handler": "_execute_workspace_rollback", "mutates": True},
     "workspace.status": {"handler": "_execute_workspace_status", "mutates": False},
     "vnext.context": {"handler": "_execute_vnext_context", "mutates": False},
+    "vnext.inspect": {"handler": "_execute_vnext_run", "mutates": False},
     "vnext.run": {"handler": "_execute_vnext_run", "mutates": True},
     "vnext.rollback": {"handler": "_execute_vnext_rollback", "mutates": True},
     "vnext.job_status": {"handler": "_execute_vnext_job_status", "mutates": False},
@@ -1489,6 +1490,7 @@ class DurableAnsysService(DurableService):
                 "design.live_patch",
                 "design.live_finalize",
                 "vnext.context",
+                "vnext.inspect",
                 "vnext.rollback",
                 "vnext.job_status",
             }
