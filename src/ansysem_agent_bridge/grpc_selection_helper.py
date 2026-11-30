@@ -104,6 +104,13 @@ class WarmAedtReader:
 
 
 def main() -> int:
+    # Isolate our JSON-line protocol on a dedicated dup of fd 1, then redirect
+    # fd 1 -> stderr so PyAEDT INFO chatter can NEVER corrupt JSON framing.
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+
     # Avoid PyAEDT pkgutil scanning $HOME when started from ~
     with suppress(OSError):
         if Path.cwd() == Path.home():
@@ -115,9 +122,9 @@ def main() -> int:
     with suppress(Exception):
         reader._ensure_connected()
 
-    # Signal readiness on stdout (keep vendor chatter on stderr)
-    sys.__stdout__.write(json.dumps({"ready": True, "pid": os.getpid()}) + "\n")
-    sys.__stdout__.flush()
+    # Signal readiness on isolated protocol stream
+    proto_out.write(json.dumps({"ready": True, "pid": os.getpid()}) + "\n")
+    proto_out.flush()
 
     for raw in sys.stdin:
         line = raw.strip()
@@ -138,10 +145,11 @@ def main() -> int:
                 resp = {"ok": True, "identity": ident}
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
-        sys.__stdout__.write(json.dumps(resp, ensure_ascii=False) + "\n")
-        sys.__stdout__.flush()
+        proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        proto_out.flush()
 
     reader.close()
+    proto_out.close()
     return 0
 
 
