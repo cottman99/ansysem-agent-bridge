@@ -42,7 +42,7 @@ def test_aedt_multigroup_staging_and_clipboard_summary(tmp_path: Path) -> None:
     )
     assert b1["state"] == "staging"
     assert len(b1["groups"]) == 1
-    assert b1["groups"][0]["label"] == "A组"
+    assert b1["groups"][0]["label"] == "#1"
     assert b1["groups"][0]["eda"] == "ansysem"
 
     b2 = stage_selection_to_vnext(
@@ -50,11 +50,11 @@ def test_aedt_multigroup_staging_and_clipboard_summary(tmp_path: Path) -> None:
     )
     assert b2["state"] == "dispatched"
     assert len(b2["groups"]) == 2
-    assert b2["groups"][1]["label"] == "B组"
+    assert b2["groups"][1]["label"] == "#2"
 
     clip = format_vnext_batch_clipboard(b2)
-    assert "A组 (Diff_Via:HFSS3DLayout1 [Via_P, Via_N])" in clip
-    assert "B组 (Diff_Via:HFSS3DLayout1 [GND_Stitch_1])" in clip
+    assert "#1 (Diff_Via:HFSS3DLayout1 [Via_P, Via_N])" in clip
+    assert "#2 (Diff_Via:HFSS3DLayout1 [GND_Stitch_1])" in clip
     assert "eda.context" in clip
 
     cleared = stage_selection_to_vnext(id_a, clear=True, staging_path=staging_file)

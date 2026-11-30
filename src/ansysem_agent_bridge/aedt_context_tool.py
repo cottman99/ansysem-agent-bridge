@@ -54,9 +54,7 @@ def _load_vnext_batch(path: Path | None = None) -> dict[str, Any]:
 
 
 def _group_label_for_index(idx: int) -> str:
-    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    letter = letters[idx] if idx < len(letters) else f"G{idx + 1}"
-    return f"{letter}组"
+    return f"#{idx + 1}"
 
 
 def format_vnext_batch_clipboard(batch: dict[str, Any]) -> str:

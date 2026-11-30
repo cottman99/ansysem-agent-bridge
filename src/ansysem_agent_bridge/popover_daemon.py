@@ -97,8 +97,7 @@ def _load_batch(path: Path | None = None) -> dict[str, Any]:
 
 
 def _group_label(idx: int) -> str:
-    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    return f"{letters[idx]}组" if idx < len(letters) else f"G{idx + 1}组"
+    return f"#{idx + 1}"
 
 
 def format_clipboard(batch: dict[str, Any]) -> str:
@@ -734,7 +733,7 @@ class GtkArknightsPopover:
         self._btn_dispatch.connect("clicked", lambda *_: self._finish("dispatch"))
         btn_row.pack_end(self._btn_dispatch, False, False, 0)
 
-        btn_stage = Gtk.Button(label="ENTER 暂存本组")
+        btn_stage = Gtk.Button(label="ENTER 暂存本条")
         btn_stage.get_style_context().add_class("ak-btn")
         btn_stage.get_style_context().add_class("cyan")
         btn_stage.connect("clicked", lambda *_: self._finish("stage"))
@@ -829,10 +828,10 @@ class GtkArknightsPopover:
         self._sel_lbl.set_text(summary)
         self._staged_lbl.set_text(f"{staged_n:02d} STAGED")
         self._staged_panel_title.set_text(
-            f"STAGED QUEUE // 已暂存 {staged_n:02d} 组（将随本组一同提交）"
+            f"STAGED QUEUE // 已暂存 {staged_n:02d} 条（将随当前一并提交）"
         )
         self._btn_dispatch.set_label(
-            f"CTRL+ENTER 提交全部 ({staged_n + 1}组)" if staged_n > 0 else "CTRL+ENTER 直接提交"
+            f"CTRL+ENTER 提交全部 ({staged_n + 1}条)" if staged_n > 0 else "CTRL+ENTER 直接提交"
         )
 
         self._staged_rows_box.show_all()
@@ -992,10 +991,10 @@ class TkArknightsPopover:
         self._sel_lbl.config(text=summary[:58])
         self._staged_lbl.config(text=f"{staged_n:02d} STAGED")
         self._staged_panel_title.config(
-            text=f"STAGED QUEUE // 已暂存 {staged_n:02d} 组（将随本组一同提交）"
+            text=f"STAGED QUEUE // 已暂存 {staged_n:02d} 条（将随当前一并提交）"
         )
         self._btn_dispatch.config(
-            text=f"CTRL+ENTER 提交全部 ({staged_n + 1}组)" if staged_n > 0 else "CTRL+ENTER 直接提交"
+            text=f"CTRL+ENTER 提交全部 ({staged_n + 1}条)" if staged_n > 0 else "CTRL+ENTER 直接提交"
         )
         if staged_n > 0:
             self._staged_panel.pack(fill="x", before=self._hdr)

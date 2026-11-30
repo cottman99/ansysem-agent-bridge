@@ -34,7 +34,7 @@ def test_commit_stage_action_and_clipboard(tmp_path: Path) -> None:
     assert b1 is not None
     assert b1["state"] == "staging"
     assert len(b1["groups"]) == 1
-    assert b1["groups"][0]["label"] == "A组"
+    assert b1["groups"][0]["label"] == "#1"
     assert b1["groups"][0]["note"] == "sweep w2"
 
     b2 = popover_daemon.commit_stage_action(
@@ -43,18 +43,18 @@ def test_commit_stage_action_and_clipboard(tmp_path: Path) -> None:
     assert b2 is not None
     assert b2["state"] == "dispatched"
     assert len(b2["groups"]) == 2
-    assert b2["groups"][1]["label"] == "B组"
+    assert b2["groups"][1]["label"] == "#2"
 
     clip = popover_daemon.format_clipboard(b2)
-    assert "A组" in clip and "B组" in clip and "line_3" in clip
+    assert "#1" in clip and "#2" in clip and "line_3" in clip
 
     # Removing first group re-labels remaining group cleanly
     gid_a = b1["groups"][0]["group_id"]
     after_del = popover_daemon.remove_staged_group(gid_a, staging_path=staging_path)
     assert len(after_del["groups"]) == 1
-    assert after_del["groups"][0]["label"] == "A组"
+    assert after_del["groups"][0]["label"] == "#1"
     lbl, detail = popover_daemon.format_group_row_text(after_del["groups"][0])
-    assert lbl == "A组" and "line_3" in detail and "export s4p" in detail
+    assert lbl == "#1" and "line_3" in detail and "export s4p" in detail
 
     cleared = popover_daemon.commit_stage_action(ident, action="clear", staging_path=staging_path)
     assert cleared is not None
