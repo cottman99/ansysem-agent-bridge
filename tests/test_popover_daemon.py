@@ -11,6 +11,8 @@ from ansysem_agent_bridge import context_addin, popover_daemon
 
 
 def test_parse_hotkey_modifiers() -> None:
+    assert popover_daemon.staging_file_path(":4.0").name == "queue-_4.json"
+    assert popover_daemon.staging_file_path(":4") == popover_daemon.staging_file_path(":4.0")
     assert popover_daemon.parse_hotkey("") is None
     mod, key = popover_daemon.parse_hotkey("Alt+Shift+A") or (0, "")
     assert mod == ((1 << 3) | (1 << 0))

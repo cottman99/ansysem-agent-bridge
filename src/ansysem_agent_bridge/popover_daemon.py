@@ -17,6 +17,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -25,10 +26,15 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 # ---------------------------------------------------------------------------
 # Shared staging / formatting helpers (stdlib-only so system python3 works)
@@ -52,14 +58,40 @@ def runtime_dir() -> Path:
     return d
 
 
-def staging_file_path() -> Path:
-    return runtime_dir() / "vnext-staging.json"
+def normalize_display_key(display: str | None = None) -> str:
+    raw = (display or os.environ.get("DISPLAY") or "default").strip()
+    if re.search(r":\d+\.\d+$", raw) and raw.endswith(".0"):
+        raw = raw[:-2]
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", raw)
+    return cleaned or "default"
+
+
+def staging_file_path(display: str | None = None) -> Path:
+    root = Path.home() / ".eda-bridge-vnext"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"queue-{normalize_display_key(display)}.json"
+
+
+@contextmanager
+def queue_flock(queue_path: Path):
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    if _fcntl is None:
+        yield
+        return
+    lock_path = queue_path.parent / f".{queue_path.stem}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        yield
+    finally:
+        with suppress(OSError):
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(fd)
 
 
 def daemon_state_path(display: str | None = None) -> Path:
-    disp = (display or os.environ.get("DISPLAY") or "default").strip()
-    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disp)
-    return runtime_dir() / f"popover-daemon-{safe}.json"
+    return runtime_dir() / f"popover-daemon-{normalize_display_key(display)}.json"
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
@@ -78,12 +110,13 @@ def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
                 os.unlink(tmp)
 
 
-def _load_batch(path: Path | None = None) -> dict[str, Any]:
-    target = path or staging_file_path()
+def _load_batch_unlocked(target: Path) -> dict[str, Any]:
     if target.is_file():
         try:
             data = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("groups"), list):
+                data.setdefault("schema_version", 1)
+                data.setdefault("revision", 0)
                 return data
         except (OSError, ValueError):
             pass
@@ -92,8 +125,15 @@ def _load_batch(path: Path | None = None) -> dict[str, Any]:
         "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
         "state": "staging",
         "groups": [],
+        "revision": 0,
         "updated_at": _utc_now(),
     }
+
+
+def _load_batch(path: Path | None = None) -> dict[str, Any]:
+    target = path or staging_file_path()
+    with queue_flock(target):
+        return _load_batch_unlocked(target)
 
 
 def _group_label(idx: int) -> str:
@@ -125,82 +165,92 @@ def commit_stage_action(
     note: str = "",
     staging_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Fast (< 0.5 ms) atomic writer into vnext-staging.json (zero disk hashing)."""
+    """Fast (< 0.5 ms) locked atomic writer into shared queue-<display>.json."""
     target = staging_path or staging_file_path()
-    if action == "clear":
-        empty = {
-            "schema_version": 1,
-            "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
-            "state": "staging",
-            "groups": [],
-            "updated_at": _utc_now(),
-        }
-        _write_private_json(target, empty)
-        return empty
-    if action not in ("stage", "dispatch"):
-        return None
+    with queue_flock(target):
+        if action == "clear":
+            prev = _load_batch_unlocked(target)
+            empty = {
+                "schema_version": 1,
+                "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
+                "state": "staging",
+                "groups": [],
+                "revision": int(prev.get("revision") or 0) + 1,
+                "updated_at": _utc_now(),
+            }
+            _write_private_json(target, empty)
+            return empty
+        if action not in ("stage", "dispatch"):
+            return None
 
-    batch = _load_batch(target)
-    if batch.get("state") in ("dispatched", "consumed"):
-        batch = {
-            "schema_version": 1,
-            "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
-            "state": "staging",
-            "groups": [],
-            "updated_at": _utc_now(),
-        }
+        batch = _load_batch_unlocked(target)
+        if batch.get("state") in ("dispatched", "consumed"):
+            batch = {
+                "schema_version": 1,
+                "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
+                "state": "staging",
+                "groups": [],
+                "revision": int(batch.get("revision") or 0),
+                "updated_at": _utc_now(),
+            }
 
-    sel = identity.get("selection") or {}
-    items: list[dict[str, Any]] = []
-    if isinstance(sel.get("hierarchy"), list) and sel["hierarchy"]:
-        items = [{"name": str(n), "type": "canvas_object"} for n in sel["hierarchy"][:32]]
-    elif isinstance(sel.get("objects"), list) and sel["objects"]:
-        items = [{"name": str(n), "type": "canvas_object"} for n in sel["objects"][:32]]
-    elif isinstance(sel.get("path"), list) and sel["path"]:
-        items = [{"path": "/".join(str(p) for p in sel["path"]), "type": str(sel.get("source") or "tree")}]
+        sel = identity.get("selection") or {}
+        items: list[dict[str, Any]] = []
+        if isinstance(sel.get("hierarchy"), list) and sel["hierarchy"]:
+            items = [{"name": str(n), "type": "canvas_object"} for n in sel["hierarchy"][:32]]
+        elif isinstance(sel.get("objects"), list) and sel["objects"]:
+            items = [{"name": str(n), "type": "canvas_object"} for n in sel["objects"][:32]]
+        elif isinstance(sel.get("path"), list) and sel["path"]:
+            items = [{"path": "/".join(str(p) for p in sel["path"]), "type": str(sel.get("source") or "tree")}]
 
-    groups = list(batch.get("groups") or [])
-    idx = len(groups)
-    label = _group_label(idx)
-    cellview = ":".join(
-        part
-        for part in (str(identity.get("project_name") or ""), str(identity.get("design") or ""))
-        if part
-    )
-    groups.append(
-        {
-            "group_id": f"grp_{idx + 1}_{hashlib.sha256(_utc_now().encode('utf-8')).hexdigest()[:6]}",
-            "label": label,
-            "eda": "ansysem",
-            "workspace": str(identity.get("project") or ""),
-            "cellview": cellview or str(identity.get("project_name") or "aedt"),
-            "selection": items,
-            "note": str(note or "").strip(),
-            "created_at": _utc_now(),
-            "state": "dispatched" if action == "dispatch" else "staging",
-        }
-    )
-    batch["groups"] = groups
-    batch["state"] = "dispatched" if action == "dispatch" else "staging"
-    batch["updated_at"] = _utc_now()
-    _write_private_json(target, batch)
-    return batch
+        groups = list(batch.get("groups") or [])
+        idx = len(groups)
+        now = _utc_now()
+        cellview = ":".join(
+            part
+            for part in (str(identity.get("project_name") or ""), str(identity.get("design") or ""))
+            if part
+        )
+        groups.append(
+            {
+                "group_id": f"aedt_{idx + 1}_{hashlib.sha256(now.encode('utf-8')).hexdigest()[:6]}",
+                "label": _group_label(idx),
+                "eda": "ansysem",
+                "workspace": str(identity.get("project") or ""),
+                "cellview": cellview or str(identity.get("project_name") or "aedt"),
+                "selection": items,
+                "note": str(note or "").strip(),
+                "created_at": now,
+                "updated_at": now,
+                "state": "dispatched" if action == "dispatch" else "staging",
+            }
+        )
+        for g_idx, g in enumerate(groups):
+            g["label"] = _group_label(g_idx)
+        batch["groups"] = groups
+        batch["state"] = "dispatched" if action == "dispatch" else "staging"
+        batch["revision"] = int(batch.get("revision") or 0) + 1
+        batch["updated_at"] = now
+        _write_private_json(target, batch)
+        return batch
 
 
 def remove_staged_group(
     group_id: str, *, staging_path: Path | None = None
 ) -> dict[str, Any]:
-    """Delete one staged group by group_id from vnext-staging.json (< 0.5 ms)."""
+    """Delete one staged group by group_id from shared queue-<display>.json (< 0.5 ms)."""
     target = staging_path or staging_file_path()
-    batch = _load_batch(target)
-    groups = [g for g in (batch.get("groups") or []) if g.get("group_id") != group_id]
-    for idx, g in enumerate(groups):
-        g["label"] = _group_label(idx)
-    batch["groups"] = groups
-    batch["state"] = "staging"
-    batch["updated_at"] = _utc_now()
-    _write_private_json(target, batch)
-    return batch
+    with queue_flock(target):
+        batch = _load_batch_unlocked(target)
+        groups = [g for g in (batch.get("groups") or []) if g.get("group_id") != group_id]
+        for idx, g in enumerate(groups):
+            g["label"] = _group_label(idx)
+        batch["groups"] = groups
+        batch["state"] = "staging"
+        batch["revision"] = int(batch.get("revision") or 0) + 1
+        batch["updated_at"] = _utc_now()
+        _write_private_json(target, batch)
+        return batch
 
 
 def format_group_row_text(g: dict[str, Any]) -> tuple[str, str]:

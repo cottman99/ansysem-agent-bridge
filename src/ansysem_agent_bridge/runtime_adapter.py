@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -16,7 +19,7 @@ from . import __version__
 from .aedt_context_tool import store_context
 from .capabilities import capability_map
 from .config import agent_home
-from .discovery import select_installation
+from .discovery import discover_installations, select_installation
 from .docs_backend import docs_status, get_doc, query_docs
 from .experience_shortcuts import (
     compiled_shortcut_binding,
@@ -1088,32 +1091,29 @@ class _AnsysAdapterBase:
             except Exception:
                 version = ""
 
-        staging_path = agent_home() / "runtime" / "vnext-staging.json"
+        from .popover_daemon import _load_batch_unlocked, _write_private_json, queue_flock, staging_file_path
+
+        display = request.target.get("display") or os.environ.get("DISPLAY")
+        staging_path = staging_file_path(display=display)
         staged_batch = None
-        if staging_path.is_file():
-            try:
-                staged_batch = json.loads(staging_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                staged_batch = None
         dismissed_ids = {
             str(gid)
             for gid in ((request.payload or {}).get("dismissed_origin_ids") or [])
             if gid
         }
-        if dismissed_ids and isinstance(staged_batch, dict) and isinstance(staged_batch.get("groups"), list):
-            orig_groups = staged_batch["groups"]
-            kept = [g for g in orig_groups if str(g.get("group_id") or "") not in dismissed_ids]
-            if len(kept) != len(orig_groups):
-                for idx, grp in enumerate(kept, start=1):
-                    grp["label"] = f"#{idx}"
-                staged_batch["groups"] = kept
-                staged_batch["updated_at"] = datetime.now(timezone.utc).isoformat()
-                try:
-                    tmp = staging_path.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(staged_batch, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    tmp.replace(staging_path)
-                except OSError:
-                    pass
+        with queue_flock(staging_path):
+            if staging_path.is_file():
+                staged_batch = _load_batch_unlocked(staging_path)
+            if dismissed_ids and isinstance(staged_batch, dict) and isinstance(staged_batch.get("groups"), list):
+                orig_groups = staged_batch["groups"]
+                kept = [g for g in orig_groups if str(g.get("group_id") or "") not in dismissed_ids]
+                if len(kept) != len(orig_groups):
+                    for idx, grp in enumerate(kept, start=1):
+                        grp["label"] = f"#{idx}"
+                    staged_batch["groups"] = kept
+                    staged_batch["revision"] = int(staged_batch.get("revision") or 0) + 1
+                    staged_batch["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    _write_private_json(staging_path, staged_batch)
 
         fingerprints: dict[str, str] = {}
         if isinstance(staged_batch, dict):
@@ -1140,6 +1140,156 @@ class _AnsysAdapterBase:
             "staged_batch": staged_batch,
         }
 
+    def _execute_vnext_inspect(
+        self,
+        *,
+        request,
+        code: str,
+        summary: str,
+        patch_id: str,
+        workspace: Any,
+        cellview: str,
+    ) -> dict[str, Any]:
+        inst = None
+        try:
+            inst = select_installation(request.target.get("version"))
+        except Exception:
+            found = discover_installations()
+            inst = next((x for x in found if getattr(x, "executable", None)), None) or (
+                found[0] if found else None
+            )
+        if inst is None:
+            raise RuntimeError("No Ansys AEDT installation found for mode='inspect'")
+
+        version = str(getattr(inst, "version", "") or request.target.get("version") or "2026.1")
+        inst_root = str(getattr(inst, "root", "") or "")
+        env = dict(os.environ)
+        if inst_root:
+            parts = version.split(".")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                tag = parts[0][-2:] + parts[1]
+                env.setdefault(f"ANSYSEM_ROOT{tag}", inst_root)
+            if os.name == "posix":
+                prev_ld = env.get("LD_LIBRARY_PATH", "")
+                env["LD_LIBRARY_PATH"] = inst_root + (os.pathsep + prev_ld if prev_ld else "")
+        if request.target.get("display"):
+            env.setdefault("DISPLAY", str(request.target["display"]))
+
+        staged_batch = request.payload.get("staged_batch")
+        groups = list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        wait_sec = int(request.payload.get("wait_seconds") or 60)
+
+        runner = """
+import contextlib, io, json, sys
+from types import SimpleNamespace
+req_path, res_path = sys.argv[1], sys.argv[2]
+req = json.loads(open(req_path, encoding="utf-8").read())
+import ansys.aedt.core
+from ansys.aedt.core.generic.general_methods import active_sessions
+from eda_bridge_runtime.python_execution import execute_python
+
+want_ver = req.get("version") or "2026.1"
+found = None
+for ver in (want_ver, "2026.1", "2025.2", "2025.1", "2027.1"):
+    try:
+        sess = active_sessions(version=ver)
+    except Exception:
+        sess = {}
+    if sess:
+        pid, port = next(iter(sess.items()))
+        found = (ver, int(port), int(pid))
+        break
+if found is None:
+    raise RuntimeError("No live AEDT gRPC session is available for mode='inspect'")
+
+ver, port, pid = found
+desktop = ansys.aedt.core.Desktop(
+    new_desktop=False,
+    version=ver,
+    port=port,
+    aedt_process_id=pid,
+    close_on_exit=False,
+)
+try:
+    cv = str(req.get("cellview") or "")
+    proj_name, design_name = (cv.split(":", 1) + [""])[:2] if ":" in cv else ("", "")
+    if not proj_name:
+        projs = list(desktop.project_list() or [])
+        proj_name = projs[0] if projs else ""
+    if proj_name and not design_name:
+        designs = list(desktop.design_list(proj_name) or [])
+        design_name = designs[0] if designs else ""
+    app = None
+    if proj_name and design_name:
+        try:
+            app = ansys.aedt.core.get_pyaedt_app(proj_name, design_name)
+        except Exception:
+            app = None
+    api = SimpleNamespace(
+        desktop=desktop,
+        app=app,
+        pyaedt=ansys.aedt.core,
+        odesktop=desktop.odesktop,
+    )
+    ctx = {
+        "workspace": req.get("workspace"),
+        "cellview": cv or (f"{proj_name}:{design_name}" if proj_name else ""),
+        "staged_batch": req.get("staged_batch"),
+        "groups": req.get("groups") or [],
+        "mode": "inspect",
+    }
+    program = {"language": "python", "source": req["code"]}
+    prog_res = execute_python(program, api, ctx, max_output_bytes=1048576)
+    out = {"ok": True, "cellview": ctx["cellview"], "program_result": prog_res}
+    open(res_path, "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False))
+finally:
+    with contextlib.suppress(Exception):
+        desktop.release_desktop(close_projects=False, close_desktop=False)
+"""
+        with tempfile.TemporaryDirectory(prefix="aedt-inspect-") as tmpdir:
+            tdir = Path(tmpdir)
+            req_file = tdir / "req.json"
+            res_file = tdir / "res.json"
+            req_file.write_text(
+                json.dumps(
+                    {
+                        "version": version,
+                        "workspace": workspace,
+                        "cellview": cellview,
+                        "staged_batch": staged_batch,
+                        "groups": groups,
+                        "code": code,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", runner, str(req_file), str(res_file)],
+                cwd=tempfile.gettempdir(),
+                env=env,
+                timeout=max(5, wait_sec),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not res_file.is_file():
+                err_tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
+                raise RuntimeError(f"AEDT inspect failed (rc={proc.returncode}): {err_tail}")
+            out = json.loads(res_file.read_text(encoding="utf-8"))
+        return {
+            "status": "passed",
+            "state": "passed",
+            "mode": "inspect",
+            "patch_id": patch_id,
+            "workspace": workspace,
+            "cellview": out.get("cellview") or cellview,
+            "diff_summary": summary,
+            "rollback_mode": "none",
+            "rollback_ready": False,
+            "program_result": out.get("program_result"),
+        }
+
     def _execute_vnext_run(self, request, context=None):
         mode = str(request.payload.get("mode") or "")
         code = str(request.payload.get("code") or "")
@@ -1148,6 +1298,16 @@ class _AnsysAdapterBase:
         patch_id = str(request.payload.get("patch_id") or f"vnext-{request.run_id[-12:]}")
         workspace = request.payload.get("workspace")
         cellview = str(request.payload.get("cellview") or "").strip()
+
+        if mode == "inspect":
+            return self._execute_vnext_inspect(
+                request=request,
+                code=code,
+                summary=summary,
+                patch_id=patch_id,
+                workspace=workspace,
+                cellview=cellview,
+            )
 
         if mode == "copy_solve":
             if not workspace:
@@ -1316,6 +1476,11 @@ class DurableAnsysService(DurableService):
         return self._with_default_profile(self._resolve_context(request))
 
     def should_detach(self, request):
+        if (
+            request.operation == "vnext.run"
+            and str((request.payload or {}).get("mode") or "") == "inspect"
+        ):
+            return False
         return not (
             request.operation
             in {
