@@ -267,9 +267,9 @@ def test_install_upgrade_repair_preserves_unrelated_buttons_and_tracks_python(
     assert context_addin.status(tmp_path)["automation_status"] == "ready"
     assert context_addin.status(tmp_path)["right_click"]["status"] == "requires_live_session"
     assert "User Tool" in tab.read_text()
-    assert len(list(ET.parse(tab).iter("button"))) == 4
+    assert len(list(ET.parse(tab).iter("button"))) == len(context_addin.TOOLS) + 1
     context_addin.reconcile_configured("test-profile")
-    assert len(list(ET.parse(tab).iter("button"))) == 4
+    assert len(list(ET.parse(tab).iter("button"))) == len(context_addin.TOOLS) + 1
     old = context_addin._signature()
     monkeypatch.setattr(context_addin, "_signature", lambda: {**old, "python": "/new/python"})
     assert context_addin.status(tmp_path)["status"] == "repair_required"

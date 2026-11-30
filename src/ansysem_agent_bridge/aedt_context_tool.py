@@ -199,7 +199,8 @@ def _show_zenity_staging_dialog(
     ]
     if staged_n > 0:
         cmd.append("--extra-button=清空队列")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    zenity_env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=zenity_env)
     out = (proc.stdout or "").strip()
     if proc.returncode == 0:
         return {"action": "dispatch", "note": out}
@@ -752,6 +753,9 @@ def _prepare_button_process(action: str) -> None:
     ]
     profile = records[0].get("profile") if len(records) == 1 else config.get("default_profile")
     if os.name != "nt":
+        with suppress(OSError):
+            if Path.cwd() == Path.home():
+                os.chdir(tempfile.gettempdir())
         if os.environ.get("DISPLAY"):
             os.environ["ANSYSEM_CONTEXT_DISPLAY"] = os.environ["DISPLAY"]
         for name in ("TCL_LIBRARY", "TK_LIBRARY", "TKPATH"):

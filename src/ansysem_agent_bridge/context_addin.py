@@ -19,6 +19,7 @@ PANEL = "Panel_PyAEDT_Installer"
 LEGACY_PANEL = "Panel_EDA_Agent"
 LEGACY_SHARED_PANEL = "Panel_PyAEDT_Extensions"
 TOOLS = {
+    "Stage Selection for Agent": "stage_agent_selection.py",
     "Use Current Design with Agent": "use_current_design.py",
     "Copy Agent Context": "copy_agent_context.py",
     "Agent Connection Status": "agent_connection_status.py",
