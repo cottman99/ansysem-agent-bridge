@@ -716,7 +716,7 @@ class GtkArknightsPopover:
         body.set_name("body-box")
         entry = Gtk.Entry()
         entry.set_name("note-entry")
-        entry.set_placeholder_text("输入批注… Enter 暂存本组 / Ctrl+Enter 提交全部 / Esc 取消")
+        entry.set_placeholder_text("输入批注… 按 Enter 加入队列（即时同步 Agent）/ Esc 取消")
         self._entry = entry
         body.pack_start(entry, False, False, 0)
 
@@ -727,15 +727,9 @@ class GtkArknightsPopover:
         self._btn_clear.connect("clicked", lambda *_: self._finish("clear"))
         btn_row.pack_start(self._btn_clear, False, False, 0)
 
-        self._btn_dispatch = Gtk.Button(label="CTRL+ENTER 直接提交")
-        self._btn_dispatch.get_style_context().add_class("ak-btn")
-        self._btn_dispatch.get_style_context().add_class("solid")
-        self._btn_dispatch.connect("clicked", lambda *_: self._finish("dispatch"))
-        btn_row.pack_end(self._btn_dispatch, False, False, 0)
-
-        btn_stage = Gtk.Button(label="ENTER 暂存本条")
+        btn_stage = Gtk.Button(label="ENTER 加入队列")
         btn_stage.get_style_context().add_class("ak-btn")
-        btn_stage.get_style_context().add_class("cyan")
+        btn_stage.get_style_context().add_class("solid")
         btn_stage.connect("clicked", lambda *_: self._finish("stage"))
         btn_row.pack_end(btn_stage, False, False, 0)
 
@@ -764,10 +758,7 @@ class GtkArknightsPopover:
             self._finish("cancel")
             return True
         if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
-            if event.state & Gdk.ModifierType.CONTROL_MASK:
-                self._finish("dispatch")
-            else:
-                self._finish("stage")
+            self._finish("stage")
             return True
         return False
 
@@ -826,12 +817,9 @@ class GtkArknightsPopover:
         label, summary = summarize_identity(self._identity, staged_n)
         self._badge.set_text(label)
         self._sel_lbl.set_text(summary)
-        self._staged_lbl.set_text(f"{staged_n:02d} STAGED")
+        self._staged_lbl.set_text(f"{staged_n:02d} IN QUEUE")
         self._staged_panel_title.set_text(
-            f"STAGED QUEUE // 已暂存 {staged_n:02d} 条（将随当前一并提交）"
-        )
-        self._btn_dispatch.set_label(
-            f"CTRL+ENTER 提交全部 ({staged_n + 1}条)" if staged_n > 0 else "CTRL+ENTER 直接提交"
+            f"QUEUE // 队列已有 {staged_n:02d} 条（直接对 Agent 说话即可读取）"
         )
 
         self._staged_rows_box.show_all()
@@ -939,16 +927,14 @@ class TkArknightsPopover:
         self._entry.pack(fill="x", ipady=5, pady=(0, 8))
         self._entry.bind("<Escape>", lambda _e: self._finish("cancel"))
         self._entry.bind("<Return>", lambda _e: self._finish("stage"))
-        self._entry.bind("<Control-Return>", lambda _e: self._finish("dispatch"))
+        self._entry.bind("<Control-Return>", lambda _e: self._finish("stage"))
 
         btns = tk.Frame(body, bg="#f3f4f6")
         btns.pack(fill="x")
         self._btn_clear = tk.Button(btns, text="CLEAR", bg="#ffffff", fg="#b91c1c", relief="solid", bd=1, font=("Consolas", 8, "bold"), command=lambda: self._finish("clear"))
         self._btn_clear.pack(side="left")
-        self._btn_dispatch = tk.Button(btns, text="CTRL+ENTER 直接提交", bg="#111315", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("dispatch"))
-        self._btn_dispatch.pack(side="right")
-        tk.Button(btns, text="ENTER 暂存本组", bg="#0098dc", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("stage")).pack(side="right", padx=6)
-        tk.Button(btns, text="ESC 取消", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("cancel")).pack(side="right")
+        tk.Button(btns, text="ENTER 加入队列", bg="#111315", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("stage")).pack(side="right")
+        tk.Button(btns, text="ESC 取消", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("cancel")).pack(side="right", padx=6)
 
         root.withdraw()
 
@@ -989,12 +975,9 @@ class TkArknightsPopover:
         label, summary = summarize_identity(self._identity, staged_n)
         self._badge.config(text=label)
         self._sel_lbl.config(text=summary[:58])
-        self._staged_lbl.config(text=f"{staged_n:02d} STAGED")
+        self._staged_lbl.config(text=f"{staged_n:02d} IN QUEUE")
         self._staged_panel_title.config(
-            text=f"STAGED QUEUE // 已暂存 {staged_n:02d} 条（将随当前一并提交）"
-        )
-        self._btn_dispatch.config(
-            text=f"CTRL+ENTER 提交全部 ({staged_n + 1}条)" if staged_n > 0 else "CTRL+ENTER 直接提交"
+            text=f"QUEUE // 队列已有 {staged_n:02d} 条（直接对 Agent 说话即可读取）"
         )
         if staged_n > 0:
             self._staged_panel.pack(fill="x", before=self._hdr)
