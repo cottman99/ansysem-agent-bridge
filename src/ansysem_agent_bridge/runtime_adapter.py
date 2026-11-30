@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1094,6 +1095,25 @@ class _AnsysAdapterBase:
                 staged_batch = json.loads(staging_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 staged_batch = None
+        dismissed_ids = {
+            str(gid)
+            for gid in ((request.payload or {}).get("dismissed_origin_ids") or [])
+            if gid
+        }
+        if dismissed_ids and isinstance(staged_batch, dict) and isinstance(staged_batch.get("groups"), list):
+            orig_groups = staged_batch["groups"]
+            kept = [g for g in orig_groups if str(g.get("group_id") or "") not in dismissed_ids]
+            if len(kept) != len(orig_groups):
+                for idx, grp in enumerate(kept, start=1):
+                    grp["label"] = f"#{idx}"
+                staged_batch["groups"] = kept
+                staged_batch["updated_at"] = datetime.now(timezone.utc).isoformat()
+                try:
+                    tmp = staging_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(staged_batch, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    tmp.replace(staging_path)
+                except OSError:
+                    pass
 
         fingerprints: dict[str, str] = {}
         if isinstance(staged_batch, dict):
