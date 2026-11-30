@@ -88,26 +88,32 @@ def stage_selection_to_vnext(
 ) -> dict[str, Any]:
     """Append an AEDT canvas/tree selection group into vnext-staging.json for SSE/MCP sync."""
     target = staging_path or vnext_staging_path()
+    prev = _load_vnext_batch(target)
+    prev_history = list(prev.get("history") or [])
     if clear:
         empty = {
             "schema_version": 1,
             "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
             "state": "staging",
             "groups": [],
+            "history": prev_history,
             "updated_at": _utc_now(),
         }
         _write_private_json(target, empty)
         return empty
 
-    batch = _load_vnext_batch(target)
+    batch = prev
     if batch.get("state") in {"dispatched", "consumed"}:
         batch = {
             "schema_version": 1,
             "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
             "state": "staging",
             "groups": [],
+            "history": prev_history,
             "updated_at": _utc_now(),
         }
+    else:
+        batch.setdefault("history", prev_history)
 
     sel = identity.get("selection") or {}
     items: list[dict[str, Any]] = []
@@ -146,6 +152,95 @@ def stage_selection_to_vnext(
     batch["groups"] = groups
     batch["state"] = "dispatched" if dispatch else "staging"
     batch["updated_at"] = _utc_now()
+    _write_private_json(target, batch)
+    return batch
+
+
+def delete_aedt_staged_group(
+    group_id: str, *, staging_path: Path | None = None
+) -> dict[str, Any]:
+    """Remove a single unstaged group by group_id from vnext-staging.json."""
+    target = staging_path or vnext_staging_path()
+    batch = _load_vnext_batch(target)
+    groups = list(batch.get("groups") or [])
+    batch["groups"] = [g for g in groups if str(g.get("group_id") or "") != str(group_id)]
+    batch["updated_at"] = _utc_now()
+    _write_private_json(target, batch)
+    return batch
+
+
+def dispatch_aedt_batch(*, staging_path: Path | None = None) -> dict[str, Any]:
+    """Mark all currently staged AEDT groups as dispatched and copy summary to clipboard."""
+    target = staging_path or vnext_staging_path()
+    batch = _load_vnext_batch(target)
+    if not batch.get("groups"):
+        return batch
+    batch["state"] = "dispatched"
+    batch["dispatched_at"] = _utc_now()
+    batch["updated_at"] = _utc_now()
+    _write_private_json(target, batch)
+    clip = format_vnext_batch_clipboard(batch)
+    if clip:
+        with suppress(Exception):
+            _copy_text(clip)
+    return batch
+
+
+def record_aedt_execution(
+    patch_id: str,
+    *,
+    status: str,
+    summary: str = "",
+    cellview: str = "",
+    elapsed_ms: float | None = None,
+    error: str = "",
+    groups: list[dict[str, Any]] | None = None,
+    staging_path: Path | None = None,
+    max_history: int = 20,
+) -> dict[str, Any]:
+    """Record live AEDT job / copy_solve execution status for the right-side Agent panel."""
+    target = staging_path or vnext_staging_path()
+    batch = _load_vnext_batch(target)
+    history = list(batch.get("history") or [])
+    now = _utc_now()
+    pid = str(patch_id or "").strip() or f"aedt-{hashlib.sha256(now.encode()).hexdigest()[:8]}"
+    existing = next((item for item in history if item.get("patch_id") == pid), None)
+    if existing is not None:
+        existing["status"] = str(status)
+        if summary:
+            existing["summary"] = str(summary)[:240]
+        if cellview:
+            existing["cellview"] = str(cellview)
+        if elapsed_ms is not None:
+            existing["elapsed_ms"] = round(float(elapsed_ms), 3)
+        existing["error"] = str(error or "")[:400]
+        if groups is not None:
+            existing["group_labels"] = [
+                str(g.get("label") or "") for g in groups if isinstance(g, dict) and g.get("label")
+            ]
+        existing["updated_at"] = now
+    else:
+        history.insert(
+            0,
+            {
+                "patch_id": pid,
+                "status": str(status),
+                "summary": str(summary or "AEDT Copy-Solve")[:240],
+                "cellview": str(cellview or ""),
+                "elapsed_ms": round(float(elapsed_ms), 3) if elapsed_ms is not None else None,
+                "error": str(error or "")[:400],
+                "group_labels": [
+                    str(g.get("label") or "")
+                    for g in (groups or [])
+                    if isinstance(g, dict) and g.get("label")
+                ],
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+        del history[max(1, int(max_history)) :]
+    batch["history"] = history
+    batch["updated_at"] = now
     _write_private_json(target, batch)
     return batch
 
@@ -504,7 +599,7 @@ def _verify_tree_items(identity: dict[str, Any], paths: list[list[str]]) -> None
 
 
 def _content_binding(identity: dict[str, Any]) -> dict[str, Any] | None:
-    if not identity.get("design"):
+    if not identity.get("design") or not identity.get("project"):
         return None
     project = Path(str(identity["project"])).expanduser().resolve()
     try:

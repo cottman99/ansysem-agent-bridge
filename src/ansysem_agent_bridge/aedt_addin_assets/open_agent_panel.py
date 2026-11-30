@@ -1,0 +1,3 @@
+from ansysem_agent_bridge.aedt_agent_panel import launch_aedt_agent_panel
+
+launch_aedt_agent_panel()
