@@ -188,6 +188,32 @@ def commit_stage_action(
     return batch
 
 
+def remove_staged_group(
+    group_id: str, *, staging_path: Path | None = None
+) -> dict[str, Any]:
+    """Delete one staged group by group_id from vnext-staging.json (< 0.5 ms)."""
+    target = staging_path or staging_file_path()
+    batch = _load_batch(target)
+    groups = [g for g in (batch.get("groups") or []) if g.get("group_id") != group_id]
+    for idx, g in enumerate(groups):
+        g["label"] = _group_label(idx)
+    batch["groups"] = groups
+    batch["state"] = "staging"
+    batch["updated_at"] = _utc_now()
+    _write_private_json(target, batch)
+    return batch
+
+
+def format_group_row_text(g: dict[str, Any]) -> tuple[str, str]:
+    label = str(g.get("label") or "组")
+    sel = g.get("selection") or []
+    names = [str(s.get("name") or s.get("id") or s.get("path") or "") for s in sel[:3]]
+    sel_str = ", ".join(n for n in names if n) or str(g.get("cellview") or "design")
+    note = str(g.get("note") or "").strip()
+    detail = f"[{sel_str}]  {note}" if note else f"[{sel_str}]"
+    return label, detail
+
+
 def summarize_identity(identity: dict[str, Any], staged_n: int) -> tuple[str, str]:
     label = _group_label(staged_n)
     sel = identity.get("selection") or {}
@@ -550,6 +576,57 @@ button.ak-btn.cyan {
   border-color: #0098dc;
   color: #ffffff;
 }
+#staged-panel {
+  background-color: #fafafa;
+  border-bottom: 1px solid #111315;
+}
+#staged-panel-hd {
+  background-color: #eceef1;
+  border-bottom: 1px solid #d4d8df;
+  padding: 4px 12px;
+}
+#staged-panel-title {
+  color: #4b5058;
+  font-family: monospace;
+  font-weight: 700;
+  font-size: 10px;
+}
+.staged-row {
+  background-color: #ffffff;
+  border-bottom: 1px solid #d4d8df;
+  padding: 5px 12px;
+}
+.staged-badge {
+  border: 1px solid #b45309;
+  color: #b45309;
+  background-color: #ffffff;
+  font-family: monospace;
+  font-weight: 700;
+  font-size: 10px;
+  padding: 1px 6px;
+}
+.staged-detail {
+  color: #111315;
+  font-size: 11.5px;
+}
+button.staged-del {
+  border-radius: 0px;
+  border: 1px solid #d4d8df;
+  background-image: none;
+  background-color: #ffffff;
+  color: #7c828c;
+  font-family: monospace;
+  font-weight: 700;
+  font-size: 11px;
+  padding: 0px 6px;
+  min-height: 20px;
+  min-width: 22px;
+}
+button.staged-del:hover {
+  border-color: #b91c1c;
+  color: #b91c1c;
+  background-color: #fef2f2;
+}
 button.ak-btn.danger {
   border-color: #b91c1c;
   color: #b91c1c;
@@ -587,7 +664,7 @@ class GtkArknightsPopover:
         win.set_keep_above(True)
         win.set_skip_taskbar_hint(True)
         win.set_resizable(False)
-        win.set_default_size(500, 122)
+        win.set_default_size(520, 122)
         win.connect("delete-event", self._on_delete)
         win.connect("key-press-event", self._on_key_press)
         self._win = win
@@ -599,6 +676,27 @@ class GtkArknightsPopover:
 
         col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
+        # Collapsible staged-groups list (auto-hidden when 0 groups staged)
+        staged_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        staged_panel.set_name("staged-panel")
+        sp_hd = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sp_hd.set_name("staged-panel-hd")
+        self._staged_panel_title = Gtk.Label(label="STAGED // 已暂存 00 组")
+        self._staged_panel_title.set_name("staged-panel-title")
+        self._staged_panel_title.set_xalign(0.0)
+        sp_hd.pack_start(self._staged_panel_title, True, True, 0)
+        staged_panel.pack_start(sp_hd, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_propagate_natural_height(True)
+        sc.set_max_content_height(136)
+        self._staged_rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        sc.add(self._staged_rows_box)
+        staged_panel.pack_start(sc, False, False, 0)
+        self._staged_panel = staged_panel
+        col.pack_start(staged_panel, False, False, 0)
+
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hdr.set_name("hdr-bar")
         self._badge = Gtk.Label(label="A组")
@@ -607,7 +705,7 @@ class GtkArknightsPopover:
         self._sel_lbl.set_name("sel-label")
         self._sel_lbl.set_xalign(0.0)
         self._sel_lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
-        self._sel_lbl.set_max_width_chars(44)
+        self._sel_lbl.set_max_width_chars(46)
         self._staged_lbl = Gtk.Label(label="00 STAGED")
         self._staged_lbl.set_name("staged-tag")
         hdr.pack_start(self._badge, False, False, 0)
@@ -630,11 +728,11 @@ class GtkArknightsPopover:
         self._btn_clear.connect("clicked", lambda *_: self._finish("clear"))
         btn_row.pack_start(self._btn_clear, False, False, 0)
 
-        btn_dispatch = Gtk.Button(label="CTRL+ENTER 提交全部")
-        btn_dispatch.get_style_context().add_class("ak-btn")
-        btn_dispatch.get_style_context().add_class("solid")
-        btn_dispatch.connect("clicked", lambda *_: self._finish("dispatch"))
-        btn_row.pack_end(btn_dispatch, False, False, 0)
+        self._btn_dispatch = Gtk.Button(label="CTRL+ENTER 直接提交")
+        self._btn_dispatch.get_style_context().add_class("ak-btn")
+        self._btn_dispatch.get_style_context().add_class("solid")
+        self._btn_dispatch.connect("clicked", lambda *_: self._finish("dispatch"))
+        btn_row.pack_end(self._btn_dispatch, False, False, 0)
 
         btn_stage = Gtk.Button(label="ENTER 暂存本组")
         btn_stage.get_style_context().add_class("ak-btn")
@@ -693,19 +791,64 @@ class GtkArknightsPopover:
                 with suppress(Exception):
                     self._copy_clipboard(clip)
 
+    def _remove_group(self, group_id: str) -> None:
+        remove_staged_group(group_id)
+        self._refresh_state()
+
+    def _refresh_state(self) -> int:
+        Gtk = self._Gtk
+        cur = _load_batch()
+        groups = list(cur.get("groups") or []) if cur.get("state") == "staging" else []
+        staged_n = len(groups)
+
+        for child in list(self._staged_rows_box.get_children()):
+            self._staged_rows_box.remove(child)
+        for g in groups:
+            gid = str(g.get("group_id") or "")
+            g_lbl, g_detail = format_group_row_text(g)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.get_style_context().add_class("staged-row")
+            b = Gtk.Label(label=g_lbl)
+            b.get_style_context().add_class("staged-badge")
+            d = Gtk.Label(label=g_detail)
+            d.get_style_context().add_class("staged-detail")
+            d.set_xalign(0.0)
+            d.set_ellipsize(3)
+            d.set_max_width_chars(48)
+            xbtn = Gtk.Button(label="×")
+            xbtn.get_style_context().add_class("staged-del")
+            xbtn.set_can_focus(False)
+            xbtn.connect("clicked", lambda _w, _gid=gid: self._remove_group(_gid))
+            row.pack_start(b, False, False, 0)
+            row.pack_start(d, True, True, 0)
+            row.pack_end(xbtn, False, False, 0)
+            self._staged_rows_box.pack_start(row, False, False, 0)
+
+        label, summary = summarize_identity(self._identity, staged_n)
+        self._badge.set_text(label)
+        self._sel_lbl.set_text(summary)
+        self._staged_lbl.set_text(f"{staged_n:02d} STAGED")
+        self._staged_panel_title.set_text(
+            f"STAGED QUEUE // 已暂存 {staged_n:02d} 组（将随本组一同提交）"
+        )
+        self._btn_dispatch.set_label(
+            f"CTRL+ENTER 提交全部 ({staged_n + 1}组)" if staged_n > 0 else "CTRL+ENTER 直接提交"
+        )
+
+        self._staged_rows_box.show_all()
+        self._staged_panel.set_visible(staged_n > 0)
+        self._btn_clear.set_visible(staged_n > 0)
+        self._win.resize(520, 122)
+        return staged_n
+
     def schedule_show(self, identity: dict[str, Any]) -> None:
         self._GLib.idle_add(self._show_now, identity)
 
     def _show_now(self, identity: dict[str, Any]) -> bool:
         self._identity = dict(identity)
-        cur = _load_batch()
-        staged_n = len(cur.get("groups") or []) if cur.get("state") == "staging" else 0
-        label, summary = summarize_identity(identity, staged_n)
-        self._badge.set_text(label)
-        self._sel_lbl.set_text(summary)
-        self._staged_lbl.set_text(f"{staged_n:02d} STAGED")
-        self._btn_clear.set_visible(staged_n > 0)
         self._entry.set_text("")
+        self._win.show_all()
+        staged_n = self._refresh_state()
 
         # Position cleanly beside mouse cursor within monitor bounds
         with suppress(Exception):
@@ -713,16 +856,14 @@ class GtkArknightsPopover:
             seat = display.get_default_seat()
             pointer = seat.get_pointer()
             screen, px, py = pointer.get_position()
-            w, h = 500, 126
+            w = 520
+            h = 128 + (min(staged_n, 4) * 32 + 26 if staged_n > 0 else 0)
             sw = screen.get_width()
             sh = screen.get_height()
             nx = max(12, min(px + 14, sw - w - 12))
             ny = max(12, min(py + 14, sh - h - 12))
             self._win.move(nx, ny)
 
-        self._win.show_all()
-        if staged_n == 0:
-            self._btn_clear.hide()
         self._win.present_with_time(self._Gdk.CURRENT_TIME)
         self._entry.grab_focus()
         return False
@@ -765,9 +906,27 @@ class TkArknightsPopover:
 
         col = tk.Frame(frame, bg="#f3f4f6")
         col.pack(side="left", fill="both", expand=True)
+        self._col = col
+
+        # Collapsible staged-groups list above header
+        self._staged_panel = tk.Frame(col, bg="#eceef1")
+        self._staged_panel_title = tk.Label(
+            self._staged_panel,
+            text="STAGED QUEUE // 已暂存 00 组",
+            bg="#eceef1",
+            fg="#4b5058",
+            font=("Consolas", 8, "bold"),
+            anchor="w",
+            padx=10,
+            pady=3,
+        )
+        self._staged_panel_title.pack(fill="x")
+        self._staged_rows = tk.Frame(self._staged_panel, bg="#ffffff")
+        self._staged_rows.pack(fill="x")
 
         hdr = tk.Frame(col, bg="#ffffff", padx=10, pady=6)
         hdr.pack(fill="x")
+        self._hdr = hdr
         self._badge = tk.Label(hdr, text="A组", bg="#111315", fg="#ffffff", font=("Consolas", 9, "bold"), padx=6, pady=1)
         self._badge.pack(side="left")
         self._sel_lbl = tk.Label(hdr, text="READY", bg="#ffffff", fg="#111315", font=("Segoe UI", 9, "bold"), padx=8)
@@ -787,7 +946,8 @@ class TkArknightsPopover:
         btns.pack(fill="x")
         self._btn_clear = tk.Button(btns, text="CLEAR", bg="#ffffff", fg="#b91c1c", relief="solid", bd=1, font=("Consolas", 8, "bold"), command=lambda: self._finish("clear"))
         self._btn_clear.pack(side="left")
-        tk.Button(btns, text="CTRL+ENTER 提交全部", bg="#111315", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("dispatch")).pack(side="right")
+        self._btn_dispatch = tk.Button(btns, text="CTRL+ENTER 直接提交", bg="#111315", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("dispatch"))
+        self._btn_dispatch.pack(side="right")
         tk.Button(btns, text="ENTER 暂存本组", bg="#0098dc", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("stage")).pack(side="right", padx=6)
         tk.Button(btns, text="ESC 取消", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("cancel")).pack(side="right")
 
@@ -807,6 +967,44 @@ class TkArknightsPopover:
                     self._root.clipboard_append(clip)
                     self._root.update_idletasks()
 
+    def _remove_group(self, group_id: str) -> None:
+        remove_staged_group(group_id)
+        self._refresh_state()
+
+    def _refresh_state(self) -> int:
+        tk = self._tk
+        cur = _load_batch()
+        groups = list(cur.get("groups") or []) if cur.get("state") == "staging" else []
+        staged_n = len(groups)
+        for child in list(self._staged_rows.winfo_children()):
+            child.destroy()
+        for g in groups[:5]:
+            gid = str(g.get("group_id") or "")
+            g_lbl, g_detail = format_group_row_text(g)
+            r = tk.Frame(self._staged_rows, bg="#ffffff", padx=10, pady=3)
+            r.pack(fill="x")
+            tk.Label(r, text=g_lbl, bg="#ffffff", fg="#b45309", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=4).pack(side="left")
+            tk.Label(r, text=g_detail[:54], bg="#ffffff", fg="#111315", font=("Segoe UI", 8), anchor="w", padx=6).pack(side="left", fill="x", expand=True)
+            tk.Button(r, text="×", bg="#ffffff", fg="#7c828c", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=3, command=lambda _gid=gid: self._remove_group(_gid)).pack(side="right")
+
+        label, summary = summarize_identity(self._identity, staged_n)
+        self._badge.config(text=label)
+        self._sel_lbl.config(text=summary[:58])
+        self._staged_lbl.config(text=f"{staged_n:02d} STAGED")
+        self._staged_panel_title.config(
+            text=f"STAGED QUEUE // 已暂存 {staged_n:02d} 组（将随本组一同提交）"
+        )
+        self._btn_dispatch.config(
+            text=f"CTRL+ENTER 提交全部 ({staged_n + 1}组)" if staged_n > 0 else "CTRL+ENTER 直接提交"
+        )
+        if staged_n > 0:
+            self._staged_panel.pack(fill="x", before=self._hdr)
+            self._btn_clear.pack(side="left")
+        else:
+            self._staged_panel.pack_forget()
+            self._btn_clear.pack_forget()
+        return staged_n
+
     def schedule_show(self, identity: dict[str, Any]) -> None:
         self._q.put(identity)
 
@@ -822,19 +1020,11 @@ class TkArknightsPopover:
                 self._root.quit()
                 return
             self._identity = dict(item)
-            cur = _load_batch()
-            staged_n = len(cur.get("groups") or []) if cur.get("state") == "staging" else 0
-            label, summary = summarize_identity(item, staged_n)
-            self._badge.config(text=label)
-            self._sel_lbl.config(text=summary[:58])
-            self._staged_lbl.config(text=f"{staged_n:02d} STAGED")
-            if staged_n > 0:
-                self._btn_clear.pack(side="left")
-            else:
-                self._btn_clear.pack_forget()
+            staged_n = self._refresh_state()
             self._entry.delete(0, "end")
             px, py = self._root.winfo_pointerxy()
-            self._root.geometry(f"500x124+{px + 14}+{py + 14}")
+            h = 128 + (min(staged_n, 5) * 28 + 26 if staged_n > 0 else 0)
+            self._root.geometry(f"520x{h}+{px + 14}+{py + 14}")
             self._root.deiconify()
             self._root.lift()
             self._root.focus_force()

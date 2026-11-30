@@ -48,6 +48,14 @@ def test_commit_stage_action_and_clipboard(tmp_path: Path) -> None:
     clip = popover_daemon.format_clipboard(b2)
     assert "A组" in clip and "B组" in clip and "line_3" in clip
 
+    # Removing first group re-labels remaining group cleanly
+    gid_a = b1["groups"][0]["group_id"]
+    after_del = popover_daemon.remove_staged_group(gid_a, staging_path=staging_path)
+    assert len(after_del["groups"]) == 1
+    assert after_del["groups"][0]["label"] == "A组"
+    lbl, detail = popover_daemon.format_group_row_text(after_del["groups"][0])
+    assert lbl == "A组" and "line_3" in detail and "export s4p" in detail
+
     cleared = popover_daemon.commit_stage_action(ident, action="clear", staging_path=staging_path)
     assert cleared is not None
     assert cleared["groups"] == []
