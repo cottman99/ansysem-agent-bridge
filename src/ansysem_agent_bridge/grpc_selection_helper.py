@@ -45,6 +45,13 @@ class WarmAedtReader:
         port: int | None = None,
         pid: int | None = None,
     ) -> Any:
+        # Fast path: reuse already-connected warm UDS gRPC handle without scanning sessions
+        if self._desktop is not None and self._key is not None:
+            pid_matches = pid is None or self._key[2] == int(pid)
+            port_matches = port is None or self._key[1] == int(port)
+            if pid_matches and port_matches:
+                return self._desktop
+
         if version and port and pid:
             want = (str(version), int(port), int(pid))
         else:
@@ -52,13 +59,6 @@ class WarmAedtReader:
             if found is None:
                 raise RuntimeError("No live AEDT gRPC session found.")
             want = found
-
-        if self._desktop is not None and self._key == want:
-            try:
-                _ = self._desktop.odesktop.GetVersion()
-                return self._desktop
-            except Exception:
-                self.close()
 
         self.close()
         import ansys.aedt.core
