@@ -1426,6 +1426,12 @@ finally:
             wait_sec=wait_sec,
         )
         rb_mode = "delete_branch" if branch_name else "aedt_undo"
+        rb_scope = "atomic_branch" if branch_name else "single_undo_step"
+        rb_warning = (
+            None
+            if branch_name
+            else "AEDT Revert invokes odesign.Undo() once (exact for single-step variable/property edits; for multi-step geometry edits use branch_design for atomic rollback)."
+        )
         patches = self._load_vnext_patches()
         patches[patch_id] = {
             "project": out.get("project") or "",
@@ -1434,6 +1440,7 @@ finally:
             "branch_name": out.get("branch_name"),
             "cellview": out.get("cellview") or cellview,
             "rollback_mode": rb_mode,
+            "rollback_scope": rb_scope,
         }
         self._save_vnext_patches(patches)
         return {
@@ -1445,6 +1452,8 @@ finally:
             "cellview": out.get("cellview") or cellview,
             "diff_summary": summary,
             "rollback_mode": rb_mode,
+            "rollback_scope": rb_scope,
+            **({"rollback_warning": rb_warning} if rb_warning else {}),
             "rollback_ready": True,
             "program_result": out.get("program_result"),
             "validation_result": out.get("validation_result"),
