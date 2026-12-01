@@ -1594,6 +1594,7 @@ finally:
         patches.pop(patch_id, None)
         self._save_vnext_patches(patches)
         return {
+            "status": "passed",
             "rolled_back": bool(out.get("rolled_back", True)),
             "patch_id": patch_id,
             "rollback_mode": out.get("rollback_mode") or record["rollback_mode"],
