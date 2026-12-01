@@ -1215,10 +1215,12 @@ try:
     cv = str(req.get("cellview") or "")
     proj_name, design_name = (cv.split(":", 1) + [""])[:2] if ":" in cv else ("", "")
     if not proj_name:
-        projs = list(desktop.project_list() or [])
+        raw_projs = desktop.project_list() if callable(desktop.project_list) else desktop.project_list
+        projs = list(raw_projs or [])
         proj_name = projs[0] if projs else ""
     if proj_name and not design_name:
-        designs = list(desktop.design_list(proj_name) or [])
+        raw_designs = desktop.design_list(proj_name) if callable(desktop.design_list) else desktop.design_list
+        designs = list(raw_designs or [])
         design_name = designs[0] if designs else ""
     app = None
     if proj_name and design_name:
@@ -1226,12 +1228,22 @@ try:
             app = ansys.aedt.core.get_pyaedt_app(proj_name, design_name)
         except Exception:
             app = None
-    api = SimpleNamespace(
-        desktop=desktop,
-        app=app,
-        pyaedt=ansys.aedt.core,
-        odesktop=desktop.odesktop,
-    )
+    class _InspectApi:
+        def __init__(self, app, desktop, pyaedt):
+            self.app = app
+            self.desktop = desktop
+            self.pyaedt = pyaedt
+            self.odesktop = desktop.odesktop
+        def __getattr__(self, name):
+            if self.app is not None and hasattr(self.app, name):
+                return getattr(self.app, name)
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+        def __dir__(self):
+            names = {"app", "desktop", "pyaedt", "odesktop"}
+            if self.app is not None:
+                names.update(dir(self.app))
+            return sorted(names)
+    api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core)
     ctx = {
         "workspace": req.get("workspace"),
         "cellview": cv or (f"{proj_name}:{design_name}" if proj_name else ""),
