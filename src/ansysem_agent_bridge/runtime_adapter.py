@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -256,6 +257,28 @@ def _materialize_context_native_plan(
                 )
         transaction["source_fingerprints"] = expected_fingerprints
     return plan
+
+
+_DESIGN_BLOCK_RE = re.compile(
+    r"\$begin\s+'(?:PlanarEMCircuit|HFSSModel|HFSS3DLayout|Maxwell3DModel|Q3DModel|CircuitDesign)'"
+    r"[\s\S]{0,400}?Name='([^']+)'"
+)
+_DESIGN_EDITOR_RE = re.compile(r"DesignEditor='([^']+)'")
+
+
+def _infer_aedt_design_name(project_path: Path) -> str | None:
+    """Return the first real design name declared inside an .aedt ASCII project file."""
+    try:
+        with project_path.open("r", encoding="utf-8", errors="ignore") as stream:
+            head = stream.read(4 * 1024 * 1024)
+    except OSError:
+        return None
+    match = _DESIGN_BLOCK_RE.search(head) or _DESIGN_EDITOR_RE.search(head)
+    if match:
+        name = match.group(1).strip()
+        if name:
+            return name
+    return None
 
 
 class _AnsysAdapterBase:
@@ -1534,7 +1557,7 @@ finally:
                 design_name = (
                     cellview.split(":", 1)[-1]
                     if ":" in cellview
-                    else (cellview or "HFSS3DLayout1")
+                    else (cellview or _infer_aedt_design_name(source) or "HFSS3DLayout1")
                 )
                 selectors = {"version": version, "design": design_name}
 

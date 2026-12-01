@@ -121,3 +121,55 @@ def test_durable_ansys_service_exposes_default_budgets_and_detach(tmp_path: Path
     )
     assert svc.should_detach(req_cs) is True
     assert svc.should_detach(req_lp) is False
+
+
+def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monkeypatch) -> None:
+    from ansysem_agent_bridge.runtime_adapter import _infer_aedt_design_name, build_runtime
+
+    aedt = tmp_path / "SampleBoard.aedt"
+    aedt.write_text(
+        "$begin 'AnsoftProject'\n"
+        "\t$begin 'PlanarEMCircuit'\n"
+        "\t\tRepRewriteV2=true\n"
+        "\t\tName='CustomViaDesign'\n"
+        "\t\tDesignID=0\n"
+        "\t$end 'PlanarEMCircuit'\n"
+        "$end 'AnsoftProject'\n",
+        encoding="utf-8",
+    )
+    assert _infer_aedt_design_name(aedt) == "CustomViaDesign"
+
+    captured_plans: list[dict] = []
+    monkeypatch.setenv("EDA_RUNTIME_HOME", str(tmp_path / "rt_home"))
+    monkeypatch.setattr(
+        "ansysem_agent_bridge.runtime_adapter.select_installation",
+        lambda _v=None: SimpleNamespace(version="2026 R1"),
+    )
+    monkeypatch.setattr(
+        "ansysem_agent_bridge.project_bundle.bundle_content_sha256",
+        lambda _p: "a" * 64,
+    )
+    monkeypatch.setattr(
+        "ansysem_agent_bridge.runtime_adapter.execute_native_program",
+        lambda plan, **_kw: captured_plans.append(plan)
+        or {"program_result": {"ok": True}, "validation_result": {"status": "passed"}},
+    )
+
+    rt = build_runtime(tmp_path / "ledger.sqlite3")
+    req = RequestEnvelope(
+        purpose="Infer design when cellview omitted",
+        target={"eda": "ansys-electronics-desktop", "version": "2026 R1"},
+        operation="vnext.run",
+        payload={
+            "mode": "copy_solve",
+            "workspace": str(aedt),
+            "patch_id": "patch_infer",
+            "code": "def run(api, context):\n    return {'ok': True}\n",
+            "summary": "Infer design name",
+        },
+        idempotency_key="ans-infer-1",
+    )
+    res = rt.execute(req)
+    assert res.status == "passed"
+    assert captured_plans[0]["scope"]["selectors"]["design"] == "CustomViaDesign"
+
