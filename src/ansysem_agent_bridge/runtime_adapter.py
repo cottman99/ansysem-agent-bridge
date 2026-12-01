@@ -1233,6 +1233,7 @@ class _AnsysAdapterBase:
 
         runner = """
 import contextlib, json, sys, time
+from pathlib import Path
 req_path, res_path = sys.argv[1], sys.argv[2]
 req = json.loads(open(req_path, encoding="utf-8").read())
 import ansys.aedt.core
@@ -1262,15 +1263,17 @@ desktop = ansys.aedt.core.Desktop(
     close_on_exit=False,
 )
 class _InspectApi:
-    def __init__(self, app, desktop, pyaedt):
+    def __init__(self, app, desktop, pyaedt, reason=None):
         self.app = app
         self.desktop = desktop
         self.pyaedt = pyaedt
         self.odesktop = desktop.odesktop
+        self._reason = reason
     def __getattr__(self, name):
         if self.app is not None and hasattr(self.app, name):
             return getattr(self.app, name)
-        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+        extra = f" ({self._reason})" if self._reason else ""
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'{extra}")
     def __dir__(self):
         names = {"app", "desktop", "pyaedt", "odesktop"}
         if self.app is not None:
@@ -1279,24 +1282,39 @@ class _InspectApi:
 
 started = time.monotonic()
 try:
+    action = req.get("action") or "inspect"
+    raw_projs = desktop.project_list() if callable(desktop.project_list) else desktop.project_list
+    open_projs = [str(p) for p in list(raw_projs or [])]
     cv = str(req.get("cellview") or "")
     proj_name, design_name = (cv.split(":", 1) + [""])[:2] if ":" in cv else ("", "")
+    want_ws = str(req.get("workspace") or "").strip()
+    if not proj_name and want_ws.lower().endswith(".aedt"):
+        proj_name = Path(want_ws).stem
+    if proj_name and proj_name not in open_projs and action in {"inspect", "live_patch"}:
+        raise RuntimeError(
+            f"Project {proj_name!r} is not open in live AEDT (open projects: {open_projs}). "
+            "To inspect completed copy_solve outputs, read the promoted artifact_root files "
+            "(summary.json / sparams.json / .sNp) instead of calling eda_inspect, or open the project first."
+        )
     if not proj_name:
-        raw_projs = desktop.project_list() if callable(desktop.project_list) else desktop.project_list
-        projs = list(raw_projs or [])
-        proj_name = projs[0] if projs else ""
+        proj_name = open_projs[0] if open_projs else ""
     if proj_name and not design_name:
         raw_designs = desktop.design_list(proj_name) if callable(desktop.design_list) else desktop.design_list
         designs = list(raw_designs or [])
         design_name = designs[0] if designs else ""
     app = None
+    attach_reason = None
     if proj_name and design_name:
         try:
             app = ansys.aedt.core.get_pyaedt_app(proj_name, design_name)
-        except Exception:
-            app = None
-
-    action = req.get("action") or "inspect"
+        except Exception as exc:
+            attach_reason = f"Failed to attach PyAEDT to {proj_name}:{design_name}: {exc}"
+            if action in {"inspect", "live_patch"}:
+                raise RuntimeError(attach_reason) from exc
+    elif action in {"inspect", "live_patch"}:
+        raise RuntimeError(
+            f"Could not resolve open AEDT project/design in live session (open projects: {open_projs}, cellview: {cv!r})."
+        )
     if action == "rollback":
         rb_mode = req.get("rollback_mode")
         if rb_mode == "aedt_undo":
@@ -1334,7 +1352,7 @@ try:
                 raise RuntimeError(f"Failed to duplicate AEDT design as {branch_name!r}")
             design_name = branch_name
             app = ansys.aedt.core.get_pyaedt_app(proj_name, branch_name)
-        api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core)
+        api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core, reason=attach_reason)
         ctx = {
             "workspace": req.get("workspace"),
             "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
@@ -1561,6 +1579,7 @@ finally:
                 )
                 selectors = {"version": version, "design": design_name}
 
+            artifact_output = source.parent / f"{source.stem}_{patch_id}_artifacts"
             val_source = (
                 str(validate_code)
                 if isinstance(validate_code, str) and validate_code.strip()
@@ -1576,8 +1595,8 @@ finally:
                     "resource_kind": resource_kind,
                     "selectors": selectors,
                     "read_paths": [str(source)],
-                    "write_paths": [str(output_path)],
-                    "artifacts": [],
+                    "write_paths": [str(output_path), str(artifact_output)],
+                    "artifacts": ["summary.json"],
                 },
                 "transaction": {
                     "strategy": "adapter_staging",
@@ -1587,7 +1606,7 @@ finally:
                 },
                 "validation": {
                     "program": {"language": "python", "source": val_source},
-                    "required_artifacts": [],
+                    "required_artifacts": ["summary.json"],
                 },
                 "limits": {
                     "timeout_seconds": max(
@@ -1613,11 +1632,14 @@ finally:
                 redact_paths=False,
                 admission=context.admission if context is not None else None,
             )
+            promoted_art = str(result.get("artifact_root") or artifact_output)
             return {
                 "status": "passed",
                 "state": "passed",
                 "patch_id": patch_id,
                 "workspace": str(output_path),
+                "output_workspace": str(output_path),
+                "artifact_root": promoted_art,
                 "diff_summary": summary,
                 "rollback_mode": "none",
                 "rollback_ready": False,
@@ -1625,7 +1647,7 @@ finally:
                 "validation_result": result.get("validation_result"),
                 "metrics": (result.get("validation_result") or {}).get("metrics")
                 or (result.get("program_result") or {}).get("metrics"),
-                "evidence_paths": [str(output_path)],
+                "evidence_paths": [str(output_path), promoted_art],
             }
 
         raise ValueError(f"Unsupported AnsysEM vnext.run mode: {mode!r}")
@@ -1698,6 +1720,8 @@ finally:
             "metrics": inner_data.get("metrics"),
             "artifacts": (result_envelope.get("result") or {}).get("artifacts", []),
             "evidence_paths": inner_data.get("evidence_paths") or [],
+            **({"output_workspace": inner_data["output_workspace"]} if inner_data.get("output_workspace") else {}),
+            **({"artifact_root": inner_data["artifact_root"]} if inner_data.get("artifact_root") else {}),
             "program_result": inner_data.get("program_result"),
             "validation_result": inner_data.get("validation_result"),
             "rollback_mode": inner_data.get("rollback_mode", "none"),

@@ -172,4 +172,256 @@ def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monke
     res = rt.execute(req)
     assert res.status == "passed"
     assert captured_plans[0]["scope"]["selectors"]["design"] == "CustomViaDesign"
+    assert captured_plans[0]["scope"]["artifacts"] == ["summary.json"]
+    assert len(captured_plans[0]["scope"]["write_paths"]) == 2
+    assert captured_plans[0]["scope"]["write_paths"][1].endswith("_patch_infer_artifacts")
+
+
+def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path) -> None:
+    import json
+    from ansysem_agent_bridge.helpers import AnsysCopySolveHelpers
+    from ansysem_agent_bridge.native_program import _rewrite_stage_paths, _tail_aedt_solver_progress
+
+    class _FakeSweep:
+        def __init__(self, name: str, props: dict) -> None:
+            self.name = name
+            self.props = props
+            self.updated = 0
+
+        def update(self) -> None:
+            self.updated += 1
+
+    class _FakeSetup:
+        def __init__(self) -> None:
+            self.name = "HFSS Setup 1"
+            self.sweeps = [
+                _FakeSweep("OldWideSweep", {"Enabled": True, "Frequencies": ["1GHz", "2GHz", "3GHz"]}),
+            ]
+            self.props = {
+                "Data": {
+                    "OldWideSweep": {"Enabled": True, "Frequencies": ["1GHz", "2GHz", "3GHz"]},
+                }
+            }
+            self.updated = 0
+
+        def add_sweep(self, name: str, sweep_type: str = "Discrete"):
+            sw = _FakeSweep(name, {"Type": sweep_type, "Frequencies": ["1GHz"] * 501})
+            self.sweeps.append(sw)
+            self.props["Data"][name] = {"Type": sweep_type, "Frequencies": ["1GHz"] * 501}
+            return sw
+
+        def update(self) -> None:
+            self.updated += 1
+
+    fake_setup = _FakeSetup()
+
+    class _FakeMatrix:
+        def __init__(self, rows: list[list[float]]) -> None:
+            self._rows = rows
+
+        def tolist(self):
+            return self._rows
+
+    # Trailing column is the value; column 0 is bogus variation index (must NOT be picked!)
+    fake_sd = SimpleNamespace(
+        primary_sweep_values=[5.0],
+        full_matrix_real_imag=(
+            {
+                "S(p1,p1)": _FakeMatrix([[284.0, 5.0, 0.25]]),
+                "S(p2,p1)": _FakeMatrix([[284.0, 5.0, 0.89]]),
+            },
+            {
+                "S(p1,p1)": _FakeMatrix([[284.0, 5.0, -0.15]]),
+                "S(p2,p1)": _FakeMatrix([[284.0, 5.0, 0.05]]),
+            },
+        ),
+    )
+
+    analyzed_calls: list[tuple[str, int]] = []
+    art_root = tmp_path / "stage_artifacts"
+    prog_file = tmp_path / "progress.json"
+    fake_api = SimpleNamespace(
+        setups=[fake_setup],
+        excitation_names=["p1", "p2"],
+        get_setup=lambda n: fake_setup if n == "HFSS Setup 1" else None,
+        analyze_setup=lambda name, cores=1: analyzed_calls.append((name, cores)) or True,
+        post=SimpleNamespace(get_solution_data=lambda **kw: fake_sd),
+        export_touchstone=lambda setup, sweep, output_file: Path(output_file).write_text("! ts\n", encoding="utf-8") and output_file,
+    )
+    helpers = AnsysCopySolveHelpers(
+        fake_api,
+        {"artifact_root": str(art_root)},
+        progress_file=prog_file,
+    )
+    cfg = helpers.configure_discrete_sweep(freqs_ghz=[5.0], sweep_name="OnePt5G", disable_others=True)
+    assert cfg["point_count"] == 1
+    assert cfg["frequencies"] == ["5GHz"]
+    assert cfg["disabled_sweeps"] == ["OldWideSweep"]
+    assert fake_setup.sweeps[0].props["Enabled"] is False
+    assert fake_setup.props["Data"]["OnePt5G"]["Frequencies"] == ["5GHz"]
+
+    sol = helpers.solve_and_extract_sparams(
+        expressions=["S(p1,p1)", "S(p2,p1)"], cores=8, export_touchstone=True
+    )
+    assert analyzed_calls == [("HFSS Setup 1", 8)]
+    assert sol["passive_ok"] is True
+    assert abs(sol["sparams"]["S(p1,p1)"][0]["real"] - 0.25) < 1e-6
+    assert abs(sol["sparams"]["S(p2,p1)"][0]["real"] - 0.89) < 1e-6
+    assert (art_root / "sparams.json").is_file()
+    assert Path(sol["touchstone_path"]).is_file()
+
+    # Check progress.json + .prof + AEDT profile.txt solver tail
+    prof_dir = tmp_path / "stage" / "Proj.aedtresults" / "Design.results" / "DV1"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "hfss.prof").write_text("Mesh Generation complete\nAdaptive Pass 5, DeltaS = 0.014\n", encoding="utf-8")
+    merged_prog = _tail_aedt_solver_progress(tmp_path / "stage", prog_file)
+    assert merged_prog is not None
+    assert "Adaptive Pass 5" in merged_prog["detail"]
+
+    prof_txt = tmp_path / "stage" / "Proj.aedtresults" / "Design" / "temp" / "DV1" / "profile.txt"
+    prof_txt.parent.mkdir(parents=True)
+    prof_txt.write_text("Name='Adaptive Pass 3'\nName='Frequency - 5GHz'\n", encoding="utf-8")
+    merged_prof_txt = _tail_aedt_solver_progress(tmp_path / "stage", prog_file)
+    assert merged_prof_txt is not None
+    assert "5GHz" in merged_prof_txt["detail"]
+    assert merged_prof_txt["phase"] == "sweep"
+
+    # Check Sweep3DLayout schema (Properties.Enable + Sweeps.Data + FreqSweepType)
+    class _Fake3DLayoutSetup:
+        def __init__(self) -> None:
+            self.name = "HFSS Setup 1"
+            self.props = {"Properties": {"Enable": "true"}}
+            self.sweeps = [
+                _FakeSweep(
+                    "Sweep 1",
+                    {
+                        "Properties": {"Enable": "true"},
+                        "Sweeps": {"Variable": "Sweep 1", "Data": "LIN 0GHz 10GHz 0.05GHz"},
+                        "FreqSweepType": "kInterpolating",
+                    },
+                )
+            ]
+
+        def add_sweep(self, name: str, sweep_type: str = "Discrete"):
+            sw = _FakeSweep(
+                name,
+                {
+                    "Properties": {"Enable": "true"},
+                    "Sweeps": {"Variable": "Freq", "Data": "LINC 1GHz 5GHz 501"},
+                    "FreqSweepType": "kDiscrete" if sweep_type == "Discrete" else "kInterpolating",
+                },
+            )
+            self.sweeps.append(sw)
+            return sw
+
+        def update(self) -> None:
+            pass
+
+    s3d = _Fake3DLayoutSetup()
+    h3d = AnsysCopySolveHelpers(
+        SimpleNamespace(setups=[s3d], get_setup=lambda _n: s3d),
+        {"artifact_root": str(art_root)},
+        progress_file=prog_file,
+    )
+    cfg3d = h3d.configure_discrete_sweep(freqs_ghz=[5.0], sweep_name="Vnext3D", disable_others=True)
+    assert cfg3d["point_count"] == 1
+    assert s3d.sweeps[0].props["Properties"]["Enable"] == "false"
+    assert s3d.sweeps[1].props["Properties"]["Enable"] == "true"
+    assert s3d.sweeps[1].props["FreqSweepType"] == "kDiscrete"
+    assert s3d.sweeps[1].props["Sweeps"]["Data"] == "5GHz"
+    pre3d = h3d.preflight_summary(cores=4)
+    assert pre3d["total_points"] == 1
+    assert pre3d["enabled_sweeps"] == [{"name": "Vnext3D", "points": 1}]
+
+    # Check path rewrite replaces stage paths with promoted paths
+    promoted_dir = tmp_path / "Proj_patch_1_artifacts"
+    rewritten = _rewrite_stage_paths(
+        {"p": str(art_root / "sparams.json"), "nested": [str(art_root)]},
+        [(str(art_root), str(promoted_dir))],
+    )
+    assert rewritten["p"] == str(promoted_dir / "sparams.json")
+    assert rewritten["nested"] == [str(promoted_dir)]
+    assert json.loads(prog_file.read_text(encoding="utf-8"))["phase"] == "solving"
+
+
+def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import types
+    from ansysem_agent_bridge.native_backends import backend_for
+    from ansysem_agent_bridge.runtime_adapter import _AnsysAdapterBase
+
+    captured_kwargs: list[dict] = []
+
+    class _FakeHfss3dLayout:
+        def __init__(self, **kw) -> None:
+            captured_kwargs.append(kw)
+            self.project_path = str(tmp_path)
+            self.project_name = "Sample"
+            self.design_name = "D1"
+            self.odesktop = SimpleNamespace(GetProcessID=lambda: 9999)
+
+    fake_core = types.ModuleType("ansys.aedt.core")
+    fake_core.Hfss3dLayout = _FakeHfss3dLayout  # type: ignore[attr-defined]
+    fake_aedt = types.ModuleType("ansys.aedt")
+    fake_aedt.core = fake_core  # type: ignore[attr-defined]
+    fake_ansys = types.ModuleType("ansys")
+    fake_ansys.aedt = fake_aedt  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ansys", fake_ansys)
+    monkeypatch.setitem(sys.modules, "ansys.aedt", fake_aedt)
+    monkeypatch.setitem(sys.modules, "ansys.aedt.core", fake_core)
+
+    b = backend_for("ansys.pyaedt.hfss3dlayout", "background")
+    b.open(tmp_path / "Sample.aedt", {"design": "D1", "version": "2026.1"}, mode="background")
+    assert captured_kwargs[-1]["non_graphical"] is True
+
+    # Honest error check for unopened project in _aedt_live_subprocess runner script
+    fake_site = tmp_path / "fake_site"
+    pkg_dir = fake_site / "ansys" / "aedt" / "core" / "generic"
+    pkg_dir.mkdir(parents=True)
+    for d in (fake_site / "ansys", fake_site / "ansys" / "aedt", fake_site / "ansys" / "aedt" / "core", pkg_dir):
+        (d / "__init__.py").write_text("", encoding="utf-8")
+    (fake_site / "ansys" / "aedt" / "core" / "__init__.py").write_text(
+        "class Desktop:\n"
+        "    def __init__(self, **kw):\n"
+        "        self.odesktop = object()\n"
+        "    def project_list(self):\n"
+        "        return ['LiveOpenProject']\n"
+        "    def design_list(self, p):\n"
+        "        return ['DesignA']\n"
+        "    def release_desktop(self, **kw):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "general_methods.py").write_text(
+        "def active_sessions(version=None):\n    return {9999: 50055}\n",
+        encoding="utf-8",
+    )
+    prev_pp = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv("PYTHONPATH", str(fake_site) + (os.pathsep + prev_pp if prev_pp else ""))
+    monkeypatch.setattr(
+        "ansysem_agent_bridge.runtime_adapter.select_installation",
+        lambda _v=None: SimpleNamespace(version="2026.1", root=str(tmp_path)),
+    )
+    adapter = _AnsysAdapterBase()
+    req = RequestEnvelope(
+        purpose="Inspect unopened promoted output",
+        target={"eda": "ansys-electronics-desktop"},
+        operation="vnext.inspect",
+        payload={"mode": "inspect"},
+    )
+    try:
+        adapter._aedt_live_subprocess(
+            request=req,
+            req_payload={
+                "action": "inspect",
+                "workspace": str(tmp_path / "Sample_patch_123.aedt"),
+                "cellview": "",
+                "code": "def run(api, context):\n    return {}\n",
+            },
+        )
+    except RuntimeError as exc:
+        assert "is not open in live AEDT" in str(exc)
+        assert "artifact_root" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError when inspecting unopened project")
 

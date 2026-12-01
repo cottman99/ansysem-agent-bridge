@@ -33,7 +33,7 @@ class Backend:
             project=str(path),
             design=str(selectors["design"]),
             version=str(selectors["version"]),
-            non_graphical=False,
+            non_graphical=(not live),
             new_desktop=not live,
             close_on_exit=not live,
             **kwargs,
