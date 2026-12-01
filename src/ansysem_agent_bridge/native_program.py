@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sys
 import uuid
@@ -13,6 +14,7 @@ from typing import Any
 
 from eda_bridge_runtime import validate_native_program
 from eda_bridge_runtime.admission import assert_admission
+from eda_bridge_runtime.cancellation import emit_progress
 from eda_bridge_runtime.errors import ExecutionError
 from eda_bridge_runtime.process_execution import run_owned_process
 from eda_bridge_runtime.promotion import promote_paths
@@ -22,6 +24,51 @@ from eda_bridge_runtime.retention import retain_stage
 from .config import agent_home
 from .native_backends import backend_for
 from .project_bundle import bundle_content_sha256, commit_staged_project_bundle, copy_project_bundle
+
+
+def _parse_ansys_progress(stdout_tail: str, stderr_tail: str) -> dict[str, Any]:
+    """Extract coarse HFSS / PyAEDT solver phase and pass info from worker tails."""
+    text = f"{stdout_tail}\n{stderr_tail}"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    phase = "running"
+    detail = ""
+    if any("Design setup" in l and "solved correctly" in l for l in lines):
+        phase = "postprocess"
+        detail = "Solved setup; extracting solution data"
+    elif any("Solving design setup" in l for l in lines):
+        phase = "solving"
+        for l in reversed(lines):
+            if "Solving design setup" in l:
+                detail = l
+                break
+    elif any("Creating mesh" in l or "Meshing" in l for l in lines):
+        phase = "meshing"
+        detail = "Generating EM mesh"
+    elif any("been opened" in l or "Loaded" in l for l in lines):
+        phase = "opened"
+        detail = "Project opened in Ansys worker"
+    elif any("Launching AEDT server" in l or "Initializing new Desktop" in l for l in lines):
+        phase = "launching"
+        detail = "Launching Ansys Desktop gRPC worker"
+    for l in reversed(lines):
+        m_pass = re.search(r"Adaptive Pass\s+(\d+)(?:.*?Delta\s*S\s*=?\s*([0-9.eE+-]+))?", l, re.I)
+        if m_pass:
+            phase = "solving"
+            detail = (
+                f"Adaptive Pass {m_pass.group(1)} (DeltaS={m_pass.group(2)})"
+                if m_pass.group(2)
+                else f"Adaptive Pass {m_pass.group(1)}"
+            )
+            break
+        m_sweep = re.search(r"(?:Sweep|Frequency)\s+.*?(\d+\s*/\s*\d+|\d+(?:\.\d+)?\s*(?:GHz|MHz|%))", l, re.I)
+        if m_sweep:
+            phase = "sweep"
+            detail = l[:120]
+            break
+    out: dict[str, Any] = {"phase": phase}
+    if detail:
+        out["detail"] = detail[:140]
+    return out
 
 
 def _validate_ansys_plan(value: Any) -> dict[str, Any]:
@@ -85,6 +132,22 @@ def execute_native_program(
         encoding="utf-8",
     )
     try:
+        is_isolated = plan["mode"] != "live" and plan["transaction"]["strategy"] == "adapter_staging"
+        watch_dirs = [run_dir]
+        if plan["scope"].get("write_paths"):
+            watch_dirs.append(Path(plan["scope"]["write_paths"][0]).expanduser().resolve().parent)
+        emit_progress({"phase": "starting", "detail": "Starting isolated Ansys worker", "elapsed_seconds": 0.0})
+
+        def _on_progress(raw: dict[str, Any]) -> None:
+            parsed = _parse_ansys_progress(raw.get("stdout_tail", ""), raw.get("stderr_tail", ""))
+            emit_progress(
+                {
+                    **parsed,
+                    "elapsed_seconds": raw.get("elapsed_seconds", 0.0),
+                    "idle_seconds": raw.get("idle_seconds", 0.0),
+                }
+            )
+
         completed = run_owned_process(
             [
                 sys.executable,
@@ -96,6 +159,11 @@ def execute_native_program(
                 str(result_path),
             ],
             timeout=plan["limits"]["timeout_seconds"],
+            stall_timeout=plan["limits"].get("stall_timeout_seconds"),
+            isolated_copy=is_isolated,
+            progress_callback=_on_progress,
+            progress_interval_seconds=3.0,
+            watch_paths=watch_dirs,
             max_output_bytes=plan["limits"]["max_output_bytes"] + 1048576,
             kill_tree=plan["mode"] != "live",
             log_path=str(run_dir / "worker.log"),
@@ -181,8 +249,7 @@ def execute_bound_program(
             if stage_root
             else agent_home(ensure=True) / "runtime" / "native-artifacts" / uuid.uuid4().hex
         )
-        if scope["artifacts"]:
-            artifacts.mkdir(parents=True)
+        artifacts.mkdir(parents=True, exist_ok=True)
         context = {
             **scope["selectors"],
             "project": str(path),

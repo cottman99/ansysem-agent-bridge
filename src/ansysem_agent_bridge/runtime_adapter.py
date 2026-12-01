@@ -266,6 +266,19 @@ class _AnsysAdapterBase:
 
         resolved = DurableAnsysService._resolve_context(request)
         target = dict(resolved.target)
+        if (
+            resolved.operation == "vnext.run"
+            and str((resolved.payload or {}).get("mode") or "") == "copy_solve"
+        ):
+            source = (
+                resolved.payload.get("workspace")
+                or target.get("workspace")
+                or target.get("project")
+                or "unresolved"
+            )
+            canonical = os.path.normcase(str(Path(str(source)).expanduser().resolve())) if source != "unresolved" else "unresolved"
+            patch_id = str(resolved.payload.get("patch_id") or resolved.request_id)
+            return (f"ansys-electronics-desktop:copy_solve:{canonical}:{patch_id}",)
         resource = resolved.payload.get("resource_id") or target.get("resource_id")
         handle = resolved.payload.get("release_handle") or target.get("release_handle")
         if resource and handle:
@@ -1554,7 +1567,21 @@ finally:
                     "required_artifacts": [],
                 },
                 "limits": {
-                    "timeout_seconds": int(request.payload.get("wait_seconds") or 1800),
+                    "timeout_seconds": max(
+                        30,
+                        min(
+                            86400,
+                            int(
+                                request.payload.get("max_runtime_seconds")
+                                or 3600
+                            ),
+                        ),
+                    ),
+                    "stall_timeout_seconds": (
+                        900
+                        if request.payload.get("stall_timeout_seconds") is None
+                        else max(0, min(86400, int(request.payload["stall_timeout_seconds"])))
+                    ),
                     "max_output_bytes": 1048576,
                 },
             }
@@ -1613,7 +1640,27 @@ finally:
     def _execute_vnext_job_status(self, request, context=None):
         del context
         imports = _runtime_imports()
-        job = imports["JobStore"](default_jobs_path()).get(str(request.payload["job_id"]))
+        store = imports["JobStore"](default_jobs_path())
+        store.recover_orphans()
+        job_id = str(request.payload["job_id"])
+        job = store.get(job_id)
+        latest_progress = None
+        for ev in reversed(store.events(job_id)):
+            detail = ev.get("detail") or {}
+            if detail.get("event") == "job.progress" and isinstance(detail.get("progress"), dict):
+                latest_progress = detail["progress"]
+                break
+        elapsed_seconds = None
+        try:
+            started_dt = datetime.fromisoformat(str(job["created_at"]))
+            end_dt = (
+                datetime.fromisoformat(str(job["updated_at"]))
+                if job["state"] in {"passed", "failed", "cancelled", "uncertain", "orphaned"}
+                else datetime.now(timezone.utc)
+            )
+            elapsed_seconds = round(max(0.0, (end_dt - started_dt).total_seconds()), 1)
+        except Exception:
+            elapsed_seconds = None
         result_envelope = job.get("result") or {}
         inner_data = ((result_envelope.get("result") or {}).get("data")) or {}
         if isinstance(inner_data.get("bridge"), dict):
@@ -1623,6 +1670,8 @@ finally:
             "job_id": job["job_id"],
             "state": job["state"],
             "diff_summary": inner_data.get("diff_summary"),
+            "progress": latest_progress,
+            "elapsed_seconds": elapsed_seconds,
             "metrics": inner_data.get("metrics"),
             "artifacts": (result_envelope.get("result") or {}).get("artifacts", []),
             "evidence_paths": inner_data.get("evidence_paths") or [],
