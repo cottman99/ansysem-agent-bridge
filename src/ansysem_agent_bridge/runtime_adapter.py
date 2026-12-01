@@ -1141,16 +1141,35 @@ class _AnsysAdapterBase:
             "staged_batch": staged_batch,
         }
 
-    def _execute_vnext_inspect(
+    @staticmethod
+    def _vnext_patch_store_path() -> Path:
+        return Path.home() / ".ansysem-agent" / "runtime" / "vnext-patches.json"
+
+    def _load_vnext_patches(self) -> dict[str, Any]:
+        p = self._vnext_patch_store_path()
+        if not p.is_file():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_vnext_patches(self, patches: dict[str, Any]) -> None:
+        p = self._vnext_patch_store_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(patches, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+
+    def _aedt_live_subprocess(
         self,
         *,
         request,
-        code: str,
-        summary: str,
-        patch_id: str,
-        workspace: Any,
-        cellview: str,
+        req_payload: dict[str, Any],
+        wait_sec: int = 60,
     ) -> dict[str, Any]:
+        """Run a fast synchronous inspect, live_patch, or rollback action on the live AEDT gRPC session."""
         inst = None
         try:
             inst = select_installation(request.target.get("version"))
@@ -1160,7 +1179,7 @@ class _AnsysAdapterBase:
                 found[0] if found else None
             )
         if inst is None:
-            raise RuntimeError("No Ansys AEDT installation found for mode='inspect'")
+            raise RuntimeError("No Ansys AEDT installation found for live gRPC action")
 
         version = str(getattr(inst, "version", "") or request.target.get("version") or "2026.1")
         inst_root = str(getattr(inst, "root", "") or "")
@@ -1176,13 +1195,8 @@ class _AnsysAdapterBase:
         if request.target.get("display"):
             env.setdefault("DISPLAY", str(request.target["display"]))
 
-        staged_batch = request.payload.get("staged_batch")
-        groups = list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
-        wait_sec = int(request.payload.get("wait_seconds") or 60)
-
         runner = """
-import contextlib, io, json, sys
-from types import SimpleNamespace
+import contextlib, json, sys, time
 req_path, res_path = sys.argv[1], sys.argv[2]
 req = json.loads(open(req_path, encoding="utf-8").read())
 import ansys.aedt.core
@@ -1201,7 +1215,7 @@ for ver in (want_ver, "2026.1", "2025.2", "2025.1", "2027.1"):
         found = (ver, int(port), int(pid))
         break
 if found is None:
-    raise RuntimeError("No live AEDT gRPC session is available for mode='inspect'")
+    raise RuntimeError("No live AEDT gRPC session is available")
 
 ver, port, pid = found
 desktop = ansys.aedt.core.Desktop(
@@ -1211,6 +1225,23 @@ desktop = ansys.aedt.core.Desktop(
     aedt_process_id=pid,
     close_on_exit=False,
 )
+class _InspectApi:
+    def __init__(self, app, desktop, pyaedt):
+        self.app = app
+        self.desktop = desktop
+        self.pyaedt = pyaedt
+        self.odesktop = desktop.odesktop
+    def __getattr__(self, name):
+        if self.app is not None and hasattr(self.app, name):
+            return getattr(self.app, name)
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+    def __dir__(self):
+        names = {"app", "desktop", "pyaedt", "odesktop"}
+        if self.app is not None:
+            names.update(dir(self.app))
+        return sorted(names)
+
+started = time.monotonic()
 try:
     cv = str(req.get("cellview") or "")
     proj_name, design_name = (cv.split(":", 1) + [""])[:2] if ":" in cv else ("", "")
@@ -1228,55 +1259,89 @@ try:
             app = ansys.aedt.core.get_pyaedt_app(proj_name, design_name)
         except Exception:
             app = None
-    class _InspectApi:
-        def __init__(self, app, desktop, pyaedt):
-            self.app = app
-            self.desktop = desktop
-            self.pyaedt = pyaedt
-            self.odesktop = desktop.odesktop
-        def __getattr__(self, name):
-            if self.app is not None and hasattr(self.app, name):
-                return getattr(self.app, name)
-            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
-        def __dir__(self):
-            names = {"app", "desktop", "pyaedt", "odesktop"}
-            if self.app is not None:
-                names.update(dir(self.app))
-            return sorted(names)
-    api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core)
-    ctx = {
-        "workspace": req.get("workspace"),
-        "cellview": cv or (f"{proj_name}:{design_name}" if proj_name else ""),
-        "staged_batch": req.get("staged_batch"),
-        "groups": req.get("groups") or [],
-        "mode": "inspect",
-    }
-    program = {"language": "python", "source": req["code"]}
-    prog_res = execute_python(program, api, ctx, max_output_bytes=1048576)
-    out = {"ok": True, "cellview": ctx["cellview"], "program_result": prog_res}
+
+    action = req.get("action") or "inspect"
+    if action == "rollback":
+        rb_mode = req.get("rollback_mode")
+        if rb_mode == "aedt_undo":
+            undone = False
+            if app is not None and getattr(app, "odesign", None) is not None:
+                try:
+                    app.odesign.Undo()
+                    undone = True
+                except Exception:
+                    undone = False
+            if not undone:
+                oproj = desktop.odesktop.SetActiveProject(proj_name)
+                oproj.Undo()
+            out = {"ok": True, "rolled_back": True, "rollback_mode": "aedt_undo", "project": proj_name, "design": design_name, "elapsed_ms": round((time.monotonic() - started) * 1000, 3)}
+        elif rb_mode == "delete_branch":
+            branch_design = req.get("branch_name") or design_name
+            fallback = req.get("source_design")
+            if app is not None:
+                ok_del = app.delete_design(branch_design, fallback_design=fallback)
+            else:
+                oproj = desktop.odesktop.SetActiveProject(proj_name)
+                oproj.DeleteDesign(branch_design)
+                ok_del = True
+            if not ok_del:
+                raise RuntimeError(f"Failed to delete AEDT branch design {branch_design!r}")
+            out = {"ok": True, "rolled_back": True, "rollback_mode": "delete_branch", "project": proj_name, "design": fallback or "", "elapsed_ms": round((time.monotonic() - started) * 1000, 3)}
+        else:
+            raise RuntimeError(f"Unsupported AEDT live rollback_mode: {rb_mode!r}")
+    else:
+        source_design = design_name
+        branch_name = str(req.get("branch_name") or "").strip() or None
+        if action == "live_patch" and branch_name and app is not None:
+            ok_dup = app.duplicate_design(branch_name, save_after_duplicate=False)
+            if not ok_dup:
+                raise RuntimeError(f"Failed to duplicate AEDT design as {branch_name!r}")
+            design_name = branch_name
+            app = ansys.aedt.core.get_pyaedt_app(proj_name, branch_name)
+        api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core)
+        ctx = {
+            "workspace": req.get("workspace"),
+            "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
+            "source_cellview": f"{proj_name}:{source_design}" if proj_name and source_design else cv,
+            "staged_batch": req.get("staged_batch"),
+            "groups": req.get("groups") or [],
+            "mode": action,
+        }
+        prog_res = execute_python({"language": "python", "source": req["code"]}, api, ctx, max_output_bytes=1048576)
+        val_res = None
+        val_code = req.get("validate_code")
+        if isinstance(val_code, str) and val_code.strip():
+            val_res = execute_python({"language": "python", "source": val_code}, api, ctx, entrypoint="validate", max_output_bytes=1048576)
+            if val_res.get("status") != "passed":
+                if action == "live_patch":
+                    with contextlib.suppress(Exception):
+                        if branch_name and app is not None:
+                            app.delete_design(branch_name, fallback_design=source_design)
+                        elif app is not None and getattr(app, "odesign", None) is not None:
+                            app.odesign.Undo()
+                raise RuntimeError(f"AEDT live validation failed: {val_res}")
+        out = {
+            "ok": True,
+            "project": proj_name,
+            "design": design_name,
+            "source_design": source_design,
+            "branch_name": branch_name,
+            "cellview": ctx["cellview"],
+            "program_result": prog_res,
+            "validation_result": val_res,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+        }
     open(res_path, "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False))
 finally:
     with contextlib.suppress(Exception):
         desktop.release_desktop(close_projects=False, close_desktop=False)
 """
-        with tempfile.TemporaryDirectory(prefix="aedt-inspect-") as tmpdir:
+        payload = {"version": version, **req_payload}
+        with tempfile.TemporaryDirectory(prefix="aedt-live-") as tmpdir:
             tdir = Path(tmpdir)
             req_file = tdir / "req.json"
             res_file = tdir / "res.json"
-            req_file.write_text(
-                json.dumps(
-                    {
-                        "version": version,
-                        "workspace": workspace,
-                        "cellview": cellview,
-                        "staged_batch": staged_batch,
-                        "groups": groups,
-                        "code": code,
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+            req_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             proc = subprocess.run(
                 [sys.executable, "-c", runner, str(req_file), str(res_file)],
                 cwd=tempfile.gettempdir(),
@@ -1288,8 +1353,36 @@ finally:
             )
             if proc.returncode != 0 or not res_file.is_file():
                 err_tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
-                raise RuntimeError(f"AEDT inspect failed (rc={proc.returncode}): {err_tail}")
-            out = json.loads(res_file.read_text(encoding="utf-8"))
+                raise RuntimeError(
+                    f"AEDT {req_payload.get('action', 'inspect')} failed (rc={proc.returncode}): {err_tail}"
+                )
+            return json.loads(res_file.read_text(encoding="utf-8"))
+
+    def _execute_vnext_inspect(
+        self,
+        *,
+        request,
+        code: str,
+        summary: str,
+        patch_id: str,
+        workspace: Any,
+        cellview: str,
+    ) -> dict[str, Any]:
+        staged_batch = request.payload.get("staged_batch")
+        groups = list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        wait_sec = int(request.payload.get("wait_seconds") or 60)
+        out = self._aedt_live_subprocess(
+            request=request,
+            req_payload={
+                "action": "inspect",
+                "workspace": workspace,
+                "cellview": cellview,
+                "staged_batch": staged_batch,
+                "groups": groups,
+                "code": code,
+            },
+            wait_sec=wait_sec,
+        )
         return {
             "status": "passed",
             "state": "passed",
@@ -1303,6 +1396,61 @@ finally:
             "program_result": out.get("program_result"),
         }
 
+    def _execute_vnext_live_patch(
+        self,
+        *,
+        request,
+        code: str,
+        validate_code: Any,
+        summary: str,
+        patch_id: str,
+        workspace: Any,
+        cellview: str,
+        branch_name: str | None,
+    ) -> dict[str, Any]:
+        staged_batch = request.payload.get("staged_batch")
+        groups = list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        wait_sec = int(request.payload.get("wait_seconds") or 60)
+        out = self._aedt_live_subprocess(
+            request=request,
+            req_payload={
+                "action": "live_patch",
+                "workspace": workspace,
+                "cellview": cellview,
+                "branch_name": branch_name,
+                "staged_batch": staged_batch,
+                "groups": groups,
+                "code": code,
+                "validate_code": validate_code,
+            },
+            wait_sec=wait_sec,
+        )
+        rb_mode = "delete_branch" if branch_name else "aedt_undo"
+        patches = self._load_vnext_patches()
+        patches[patch_id] = {
+            "project": out.get("project") or "",
+            "design": out.get("design") or "",
+            "source_design": out.get("source_design") or "",
+            "branch_name": out.get("branch_name"),
+            "cellview": out.get("cellview") or cellview,
+            "rollback_mode": rb_mode,
+        }
+        self._save_vnext_patches(patches)
+        return {
+            "status": "passed",
+            "state": "passed",
+            "mode": "live_patch",
+            "patch_id": patch_id,
+            "workspace": workspace,
+            "cellview": out.get("cellview") or cellview,
+            "diff_summary": summary,
+            "rollback_mode": rb_mode,
+            "rollback_ready": True,
+            "program_result": out.get("program_result"),
+            "validation_result": out.get("validation_result"),
+            "elapsed_ms": out.get("elapsed_ms"),
+        }
+
     def _execute_vnext_run(self, request, context=None):
         mode = str(request.payload.get("mode") or "")
         code = str(request.payload.get("code") or "")
@@ -1311,6 +1459,7 @@ finally:
         patch_id = str(request.payload.get("patch_id") or f"vnext-{request.run_id[-12:]}")
         workspace = request.payload.get("workspace")
         cellview = str(request.payload.get("cellview") or "").strip()
+        branch_name = str(request.payload.get("branch_name") or "").strip() or None
 
         if mode == "inspect":
             return self._execute_vnext_inspect(
@@ -1320,6 +1469,18 @@ finally:
                 patch_id=patch_id,
                 workspace=workspace,
                 cellview=cellview,
+            )
+
+        if mode == "live_patch":
+            return self._execute_vnext_live_patch(
+                request=request,
+                code=code,
+                validate_code=validate_code,
+                summary=summary,
+                patch_id=patch_id,
+                workspace=workspace,
+                cellview=cellview,
+                branch_name=branch_name,
             )
 
         if mode == "copy_solve":
@@ -1408,19 +1569,36 @@ finally:
                 "evidence_paths": [str(output_path)],
             }
 
-        if mode == "live_patch":
-            raise ValueError(
-                "AnsysEM arbitrary Python live_patch is disabled without an explicit inverse "
-                "contract; use mode='copy_solve' for protected HFSS/PyEDB execution."
-            )
         raise ValueError(f"Unsupported AnsysEM vnext.run mode: {mode!r}")
 
     def _execute_vnext_rollback(self, request, context=None):
         del context
-        raise ValueError(
-            f"AnsysEM job {request.payload.get('job_id')} has no automatic rollback; "
-            "use copy_solve outputs to protect source projects."
+        patch_id = str(request.payload.get("patch_id") or "").strip()
+        patches = self._load_vnext_patches()
+        record = patches.get(patch_id)
+        if not record:
+            raise ValueError(
+                f"AnsysEM patch {patch_id or request.payload.get('job_id')!r} has no recorded live rollback state."
+            )
+        out = self._aedt_live_subprocess(
+            request=request,
+            req_payload={
+                "action": "rollback",
+                "rollback_mode": record["rollback_mode"],
+                "cellview": record.get("cellview") or "",
+                "branch_name": record.get("branch_name"),
+                "source_design": record.get("source_design") or "",
+            },
+            wait_sec=60,
         )
+        patches.pop(patch_id, None)
+        self._save_vnext_patches(patches)
+        return {
+            "rolled_back": bool(out.get("rolled_back", True)),
+            "patch_id": patch_id,
+            "rollback_mode": out.get("rollback_mode") or record["rollback_mode"],
+            "elapsed_ms": out.get("elapsed_ms", 0.0),
+        }
 
     def _execute_vnext_job_status(self, request, context=None):
         del context
@@ -1491,7 +1669,7 @@ class DurableAnsysService(DurableService):
     def should_detach(self, request):
         if (
             request.operation == "vnext.run"
-            and str((request.payload or {}).get("mode") or "") == "inspect"
+            and str((request.payload or {}).get("mode") or "") in {"inspect", "live_patch"}
         ):
             return False
         return not (
