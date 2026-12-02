@@ -25,6 +25,11 @@ def describe(query: str, *, sdk: str = "all", limit: int = 6) -> dict[str, Any]:
         if located.is_dir():
             roots.append(located)
             versions.append(f"{name}={package.version}")
+    if sdk in {"all", "pyaedt"}:
+        helpers_file = Path(__file__).resolve().parent / "helpers.py"
+        if helpers_file.is_file():
+            roots.append(helpers_file)
+            versions.append("ansysem-helpers=vnext")
     if not roots:
         return {"status": "source_missing", "results": [], "execution_available": True}
     return describe_symbols(

@@ -425,3 +425,77 @@ def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened
     else:
         raise AssertionError("Expected RuntimeError when inspecting unopened project")
 
+
+def test_sdk_docs_indexes_helpers_and_context_gates_manifest(tmp_path: Path, monkeypatch) -> None:
+    from ansysem_agent_bridge import sdk_docs
+    from ansysem_agent_bridge.runtime_adapter import _AnsysAdapterBase
+    from eda_bridge_runtime.protocol import RequestEnvelope
+
+    # 1. sdk_docs finds AnsysCopySolveHelpers methods directly from helpers.py
+    docs = sdk_docs.describe("solve_and_extract_sparams", sdk="pyaedt", limit=5)
+    assert docs["status"] in {"ready", "partial"}
+    names = [r["name"] for r in docs["results"]]
+    assert "solve_and_extract_sparams" in names
+
+    # 2. _execute_vnext_context only invokes live manifest probe when include_manifest=True, and caches it
+    monkeypatch.setattr(
+        _AnsysAdapterBase,
+        "_vnext_manifest_cache_path",
+        staticmethod(lambda: tmp_path / "vnext-manifest-cache.json"),
+    )
+    monkeypatch.setattr(
+        "ansysem_agent_bridge.runtime_adapter.select_installation",
+        lambda _v=None: SimpleNamespace(version="2026.1", root=str(tmp_path)),
+    )
+    calls: list[dict] = []
+
+    def _fake_subprocess(self, *, request, req_payload, wait_sec=60):
+        calls.append(dict(req_payload))
+        return {
+            "ok": True,
+            "design_manifest": {
+                "open_projects": ["Sample"],
+                "project": "Sample",
+                "project_path": str(tmp_path / "Sample.aedt"),
+                "design": "D1",
+                "cellview": "Sample:D1",
+                "setups": [{"name": "HFSS Setup 1", "sweeps": [{"name": "Sweep 1", "enabled": True, "points": 21}]}],
+                "excitation_names": ["p1", "p2"],
+                "variables": {"len": "1.2mm"},
+            },
+        }
+
+    adapter = _AnsysAdapterBase()
+    monkeypatch.setattr(adapter, "_aedt_live_subprocess", _fake_subprocess.__get__(adapter, _AnsysAdapterBase))
+
+    req_fast = RequestEnvelope(
+        purpose="Fast sync tick",
+        target={"eda": "ansys-electronics-desktop", "display": ":4"},
+        operation="vnext.context",
+        payload={"mutating": False},
+    )
+    res_fast = adapter._execute_vnext_context(req_fast)
+    assert calls == []
+    assert "design_manifest" not in res_fast["active_session"]
+
+    req_manifest = RequestEnvelope(
+        purpose="Explicit eda.context",
+        target={"eda": "ansys-electronics-desktop", "display": ":4"},
+        operation="vnext.context",
+        payload={"mutating": False, "include_manifest": True},
+    )
+    res1 = adapter._execute_vnext_context(req_manifest)
+    assert len(calls) == 1
+    assert res1["active_session"]["project"] == "Sample"
+    assert res1["active_session"]["design_manifest"]["excitation_names"] == ["p1", "p2"]
+
+    # Cached within TTL -> second call does not spawn subprocess again
+    res2 = adapter._execute_vnext_context(req_manifest)
+    assert len(calls) == 1
+    assert res2["active_session"]["design_manifest"]["variables"] == {"len": "1.2mm"}
+
+    # Cache invalidation forces fresh probe
+    adapter._invalidate_vnext_manifest_cache()
+    res3 = adapter._execute_vnext_context(req_manifest)
+    assert len(calls) == 2
+

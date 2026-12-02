@@ -1109,9 +1109,62 @@ class _AnsysAdapterBase:
             retain_candidate=bool(request.payload.get("retain_candidate")),
         )
 
+    @staticmethod
+    def _vnext_manifest_cache_path() -> Path:
+        return Path.home() / ".ansysem-agent" / "runtime" / "vnext-manifest-cache.json"
+
+    def _read_vnext_manifest_cache(
+        self, cache_key: str, *, ttl_seconds: float = 15.0
+    ) -> dict[str, Any] | None:
+        p = self._vnext_manifest_cache_path()
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        entry = data.get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        ts = entry.get("cached_at")
+        manifest = entry.get("manifest")
+        if not isinstance(ts, (int, float)) or not isinstance(manifest, dict):
+            return None
+        if (time.time() - float(ts)) > ttl_seconds:
+            return None
+        return manifest
+
+    def _write_vnext_manifest_cache(self, cache_key: str, manifest: dict[str, Any]) -> None:
+        p = self._vnext_manifest_cache_path()
+        data: dict[str, Any] = {}
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[cache_key] = {"cached_at": time.time(), "manifest": manifest}
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(p)
+        except Exception:
+            pass
+
+    def _invalidate_vnext_manifest_cache(self) -> None:
+        p = self._vnext_manifest_cache_path()
+        try:
+            if p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+
     def _execute_vnext_context(self, request, context=None):
         del context
-        import json
 
         version = ""
         try:
@@ -1165,14 +1218,48 @@ class _AnsysAdapterBase:
                     except Exception:
                         pass
 
+        active_session: dict[str, Any] = {
+            "profile": request.target.get("profile"),
+            "display": display,
+            "version": version,
+        }
+        if bool((request.payload or {}).get("include_manifest")):
+            cache_key = f"{display or ''}|{version}|{request.target.get('workspace') or ''}|{request.target.get('cellview') or ''}"
+            manifest = self._read_vnext_manifest_cache(cache_key)
+            if manifest is None:
+                try:
+                    raw_manifest = self._aedt_live_subprocess(
+                        request=request,
+                        req_payload={
+                            "action": "manifest",
+                            "workspace": (request.payload or {}).get("workspace")
+                            or request.target.get("workspace"),
+                            "cellview": (request.payload or {}).get("cellview")
+                            or request.target.get("cellview"),
+                        },
+                        wait_sec=15,
+                    )
+                    if isinstance(raw_manifest, dict) and raw_manifest.get("ok"):
+                        manifest = raw_manifest.get("design_manifest")
+                        if isinstance(manifest, dict):
+                            self._write_vnext_manifest_cache(cache_key, manifest)
+                except Exception:
+                    manifest = None
+            if isinstance(manifest, dict):
+                if manifest.get("project"):
+                    active_session["project"] = manifest["project"]
+                if manifest.get("project_path"):
+                    active_session["workspace"] = manifest["project_path"]
+                if manifest.get("design"):
+                    active_session["design"] = manifest["design"]
+                if manifest.get("cellview"):
+                    active_session["cellview"] = manifest["cellview"]
+                active_session["design_manifest"] = manifest
+
         return {
             "status": "passed",
             "version": version,
-            "active_session": {
-                "profile": request.target.get("profile"),
-                "display": request.target.get("display") or os.environ.get("DISPLAY"),
-                "version": version,
-            },
+            "active_session": active_session,
             "fingerprints": fingerprints,
             "staged_batch": staged_batch,
         }
@@ -1232,7 +1319,7 @@ class _AnsysAdapterBase:
             env.setdefault("DISPLAY", str(request.target["display"]))
 
         runner = """
-import contextlib, json, sys, time
+import contextlib, json, re, sys, time
 from pathlib import Path
 req_path, res_path = sys.argv[1], sys.argv[2]
 req = json.loads(open(req_path, encoding="utf-8").read())
@@ -1343,6 +1430,107 @@ try:
             out = {"ok": True, "rolled_back": True, "rollback_mode": "delete_branch", "project": proj_name, "design": fallback or "", "elapsed_ms": round((time.monotonic() - started) * 1000, 3)}
         else:
             raise RuntimeError(f"Unsupported AEDT live rollback_mode: {rb_mode!r}")
+    elif action == "manifest":
+        def _sweep_meta(sw):
+            props = getattr(sw, "props", None)
+            if not isinstance(props, dict):
+                return {"name": str(getattr(sw, "name", "")), "enabled": None, "points": None}
+            enabled = None
+            spec_text = ""
+            points = None
+            inner = props.get("Properties") if isinstance(props.get("Properties"), dict) else None
+            if inner is not None and "Enable" in inner:
+                en = inner.get("Enable")
+                enabled = en if isinstance(en, bool) else str(en).strip().lower() in {"true", "1", "yes"}
+            elif "Enabled" in props:
+                en = props.get("Enabled")
+                enabled = en if isinstance(en, bool) else str(en).strip().lower() in {"true", "1", "yes"}
+            sweeps_blk = props.get("Sweeps") if isinstance(props.get("Sweeps"), dict) else None
+            if sweeps_blk is not None and sweeps_blk.get("Data") is not None:
+                spec_text = str(sweeps_blk.get("Data") or "").strip()
+            elif isinstance(props.get("Frequencies"), (list, tuple)):
+                freqs = list(props.get("Frequencies") or [])
+                points = len(freqs)
+                if freqs:
+                    spec_text = f"{freqs[0]} .. {freqs[-1]} ({points} pts)"
+            elif props.get("RangeCount") is not None:
+                with contextlib.suppress(Exception):
+                    points = int(props.get("RangeCount"))
+                spec_text = " ".join(
+                    str(x)
+                    for x in (props.get("RangeType"), props.get("RangeStart"), props.get("RangeEnd"), props.get("RangeCount"))
+                    if x is not None
+                )
+            if points is None and spec_text:
+                toks = [t for t in spec_text.replace(";", " ").replace(",", " ").split() if t]
+                if toks and toks[0].upper() in {"LINC", "DEC", "LOG"} and len(toks) >= 4:
+                    with contextlib.suppress(Exception):
+                        points = int(toks[3])
+                elif toks and toks[0].upper() == "LIN" and len(toks) >= 4:
+                    with contextlib.suppress(Exception):
+                        def _to_hz(s):
+                            m = re.fullmatch(r"([+-]?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*([A-Za-z]*)", str(s).strip())
+                            if not m:
+                                raise ValueError(s)
+                            val = float(m.group(1))
+                            unit = m.group(2).lower()
+                            scale = {"hz": 1.0, "": 1.0, "khz": 1e3, "mhz": 1e6, "ghz": 1e9, "thz": 1e12}[unit]
+                            return val * scale
+                        f0, f1, step = _to_hz(toks[1]), _to_hz(toks[2]), _to_hz(toks[3])
+                        if step > 0 and f1 >= f0:
+                            points = int(round((f1 - f0) / step)) + 1
+                elif toks and toks[0].upper() not in {"LINC", "LIN", "DEC", "LOG"}:
+                    points = len(toks)
+            item = {"name": str(getattr(sw, "name", "")), "enabled": enabled, "points": points}
+            if spec_text:
+                item["spec"] = spec_text[:120]
+            return item
+
+        proj_file = ""
+        if app is not None:
+            proj_file = str(getattr(app, "project_file", "") or "")
+            if not proj_file and getattr(app, "project_path", None) and proj_name:
+                proj_file = str(Path(app.project_path) / f"{proj_name}.aedt")
+        setups_out = []
+        if app is not None:
+            with contextlib.suppress(Exception):
+                for s in (getattr(app, "setups", None) or []):
+                    sws = []
+                    for sw in (getattr(s, "sweeps", None) or []):
+                        with contextlib.suppress(Exception):
+                            sws.append(_sweep_meta(sw))
+                    setups_out.append({"name": str(getattr(s, "name", "")), "sweeps": sws})
+        exc_out = []
+        if app is not None:
+            with contextlib.suppress(Exception):
+                exc_out = [str(x) for x in list(getattr(app, "excitation_names", None) or [])[:40]]
+        vars_out = {}
+        if app is not None:
+            with contextlib.suppress(Exception):
+                vm = getattr(app, "variable_manager", None)
+                if vm is not None:
+                    vnames = list(
+                        getattr(vm, "independent_variable_names", None)
+                        or getattr(vm, "variable_names", None)
+                        or []
+                    )
+                    for vname in vnames[:40]:
+                        with contextlib.suppress(Exception):
+                            vars_out[str(vname)] = str(vm[vname].expression)
+        out = {
+            "ok": True,
+            "design_manifest": {
+                "open_projects": open_projs,
+                "project": proj_name,
+                "project_path": proj_file,
+                "design": design_name,
+                "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
+                "setups": setups_out,
+                "excitation_names": exc_out,
+                "variables": vars_out,
+            },
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+        }
     else:
         source_design = design_name
         branch_name = str(req.get("branch_name") or "").strip() or None
@@ -1497,6 +1685,7 @@ finally:
             "rollback_scope": rb_scope,
         }
         self._save_vnext_patches(patches)
+        self._invalidate_vnext_manifest_cache()
         return {
             "status": "passed",
             "state": "passed",
@@ -1674,6 +1863,7 @@ finally:
         )
         patches.pop(patch_id, None)
         self._save_vnext_patches(patches)
+        self._invalidate_vnext_manifest_cache()
         return {
             "status": "passed",
             "rolled_back": bool(out.get("rolled_back", True)),
