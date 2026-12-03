@@ -35,32 +35,52 @@ def test_commit_stage_action_and_clipboard(tmp_path: Path) -> None:
     )
     assert b1 is not None
     assert b1["state"] == "staging"
+    assert b1["copy_intent"] == "single"
+    assert b1["copy_seq"] == 1
     assert len(b1["groups"]) == 1
+    assert b1["groups"][0]["ref_id"] == "S1"
+    assert b1["groups"][0]["handle"] == "[@eda:S1 Diff_Via/line_3]"
     assert b1["groups"][0]["label"] == "#1"
     assert b1["groups"][0]["note"] == "sweep w2"
+    clip_single = popover_daemon.format_clipboard(b1, intent="single")
+    assert clip_single == "[@eda:S1 Diff_Via/line_3] sweep w2"
+
+    b_quiet = popover_daemon.commit_stage_action(
+        ident, action="stage", note="quiet item", copy_intent="none", staging_path=staging_path
+    )
+    assert b_quiet is not None
+    assert b_quiet["copy_intent"] == "none"
+    assert b_quiet["copy_seq"] == 1
+    assert b_quiet["groups"][1]["ref_id"] == "S2"
 
     b2 = popover_daemon.commit_stage_action(
         ident, action="dispatch", note="export s4p", staging_path=staging_path
     )
     assert b2 is not None
     assert b2["state"] == "dispatched"
-    assert len(b2["groups"]) == 2
-    assert b2["groups"][1]["label"] == "#2"
+    assert b2["copy_intent"] == "batch"
+    assert b2["copy_seq"] == 2
+    assert len(b2["groups"]) == 3
+    assert b2["groups"][2]["ref_id"] == "S3"
 
-    clip = popover_daemon.format_clipboard(b2)
-    assert "#1" in clip and "#2" in clip and "line_3" in clip
+    clip = popover_daemon.format_clipboard(b2, intent="batch")
+    assert "[@eda:S1 Diff_Via/line_3]" in clip
+    assert "[@eda:S3 Diff_Via/line_3]" in clip
+    assert "eda.context(refs=" in clip
 
-    # Removing first group re-labels remaining group cleanly
+    # Removing first group re-labels remaining group cleanly while preserving immutable S2/S3
     gid_a = b1["groups"][0]["group_id"]
     after_del = popover_daemon.remove_staged_group(gid_a, staging_path=staging_path)
-    assert len(after_del["groups"]) == 1
+    assert len(after_del["groups"]) == 2
     assert after_del["groups"][0]["label"] == "#1"
-    lbl, detail = popover_daemon.format_group_row_text(after_del["groups"][0])
-    assert lbl == "#1" and "line_3" in detail and "export s4p" in detail
+    assert after_del["groups"][0]["ref_id"] == "S2"
+    lbl, detail = popover_daemon.format_group_row_text(after_del["groups"][1])
+    assert lbl == "#2" and "line_3" in detail and "export s4p" in detail
 
     cleared = popover_daemon.commit_stage_action(ident, action="clear", staging_path=staging_path)
     assert cleared is not None
     assert cleared["groups"] == []
+    assert cleared["ref_seq"] == 3
 
 
 def test_tcp_loopback_dispatch_sub_millisecond(tmp_path: Path) -> None:

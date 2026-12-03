@@ -125,6 +125,8 @@ def _load_batch_unlocked(target: Path) -> dict[str, Any]:
         "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
         "state": "staging",
         "groups": [],
+        "ref_seq": 0,
+        "copy_seq": 0,
         "revision": 0,
         "updated_at": _utc_now(),
     }
@@ -140,21 +142,40 @@ def _group_label(idx: int) -> str:
     return f"#{idx + 1}"
 
 
-def format_clipboard(batch: dict[str, Any]) -> str:
+def format_selection_handle(g: dict[str, Any], *, include_note: bool = False) -> str:
+    ref_id = str(g.get("ref_id") or g.get("label") or "S1").strip()
+    cv = str(g.get("cellview") or "aedt").strip()
+    short_cv = cv.split(":", 1)[0] if cv.count(":") == 1 else cv
+    sel = g.get("selection") or []
+    sel_part = ""
+    if len(sel) > 3:
+        sel_part = f"{len(sel)}objs"
+    elif sel:
+        names = [str(s.get("name") or s.get("id") or s.get("path") or "").strip() for s in sel[:3]]
+        sel_part = ",".join(n for n in names if n)
+    target = f"{short_cv}/{sel_part}" if sel_part else short_cv
+    if len(target) > 56:
+        target = target[:55] + "…"
+    handle = f"[@eda:{ref_id} {target}]"
+    if include_note:
+        note = str(g.get("note") or "").strip()
+        if note:
+            return f"{handle} {note}"
+    return handle
+
+
+def format_clipboard(batch: dict[str, Any], *, intent: str = "batch") -> str:
     groups = batch.get("groups") or []
     if not groups:
         return ""
-    lines = [f"[EDA Staged Batch {batch.get('batch_id', '')} | Ansys AEDT]"]
-    for g in groups:
-        sel = g.get("selection") or []
-        names = [str(s.get("name") or s.get("id") or s.get("path") or "") for s in sel[:6]]
-        sel_str = ", ".join(n for n in names if n) or "active design"
-        note = str(g.get("note") or "").strip()
-        line = f"- {g.get('label', 'Group')} ({g.get('cellview', '')} [{sel_str}])"
-        if note:
-            line += f": {note}"
-        lines.append(line)
-    lines.append("(Call eda.context to inspect exact objects & bundle SHA-256 fingerprints.)")
+    if intent == "single":
+        last = groups[-1]
+        return format_selection_handle(last, include_note=bool(last.get("note")))
+    lines = [format_selection_handle(g, include_note=True) for g in groups]
+    refs = [str(g.get("ref_id") or g.get("label") or "").strip() for g in groups if g.get("ref_id") or g.get("label")]
+    lines.append(
+        f"(Use eda.context(refs={json.dumps(refs)}) to resolve exact objects & bundle SHA-256 fingerprints.)"
+    )
     return "\n".join(lines)
 
 
@@ -163,6 +184,7 @@ def commit_stage_action(
     *,
     action: str,
     note: str = "",
+    copy_intent: str | None = None,
     staging_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Fast (< 0.5 ms) locked atomic writer into shared queue-<display>.json."""
@@ -175,6 +197,8 @@ def commit_stage_action(
                 "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
                 "state": "staging",
                 "groups": [],
+                "ref_seq": int(prev.get("ref_seq") or 0),
+                "copy_seq": int(prev.get("copy_seq") or 0),
                 "revision": int(prev.get("revision") or 0) + 1,
                 "updated_at": _utc_now(),
             }
@@ -190,6 +214,8 @@ def commit_stage_action(
                 "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
                 "state": "staging",
                 "groups": [],
+                "ref_seq": int(batch.get("ref_seq") or 0),
+                "copy_seq": int(batch.get("copy_seq") or 0),
                 "revision": int(batch.get("revision") or 0),
                 "updated_at": _utc_now(),
             }
@@ -206,31 +232,46 @@ def commit_stage_action(
         groups = list(batch.get("groups") or [])
         idx = len(groups)
         now = _utc_now()
+        ref_seq = int(batch.get("ref_seq") or 0) + 1
+        ref_id = f"S{ref_seq}"
         cellview = ":".join(
             part
             for part in (str(identity.get("project_name") or ""), str(identity.get("design") or ""))
             if part
         )
-        groups.append(
-            {
-                "group_id": f"aedt_{idx + 1}_{hashlib.sha256(now.encode('utf-8')).hexdigest()[:6]}",
-                "label": _group_label(idx),
-                "eda": "ansysem",
-                "workspace": str(identity.get("project") or ""),
-                "cellview": cellview or str(identity.get("project_name") or "aedt"),
-                "selection": items,
-                "note": str(note or "").strip(),
-                "created_at": now,
-                "updated_at": now,
-                "state": "dispatched" if action == "dispatch" else "staging",
-            }
-        )
+        rec = {
+            "group_id": f"aedt_{idx + 1}_{hashlib.sha256(now.encode('utf-8')).hexdigest()[:6]}",
+            "ref_id": ref_id,
+            "label": _group_label(idx),
+            "eda": "ansysem",
+            "workspace": str(identity.get("project") or ""),
+            "cellview": cellview or str(identity.get("project_name") or "aedt"),
+            "selection": items,
+            "note": str(note or "").strip(),
+            "created_at": now,
+            "updated_at": now,
+            "state": "dispatched" if action == "dispatch" else "staging",
+        }
+        rec["handle"] = format_selection_handle(rec)
+        groups.append(rec)
         for g_idx, g in enumerate(groups):
             g["label"] = _group_label(g_idx)
         batch["groups"] = groups
+        batch["ref_seq"] = ref_seq
         batch["state"] = "dispatched" if action == "dispatch" else "staging"
         batch["revision"] = int(batch.get("revision") or 0) + 1
         batch["updated_at"] = now
+        eff_intent = (
+            str(copy_intent).strip().lower()
+            if copy_intent is not None
+            else ("batch" if action == "dispatch" else "single")
+        )
+        if eff_intent in ("single", "batch"):
+            batch["copy_intent"] = eff_intent
+            batch["copy_requested_at"] = now
+            batch["copy_seq"] = int(batch.get("copy_seq") or 0) + 1
+        else:
+            batch["copy_intent"] = "none"
         _write_private_json(target, batch)
         return batch
 
@@ -777,10 +818,20 @@ class GtkArknightsPopover:
         self._btn_clear.connect("clicked", lambda *_: self._finish("clear"))
         btn_row.pack_start(self._btn_clear, False, False, 0)
 
-        btn_stage = Gtk.Button(label="ENTER 加入队列")
+        btn_quiet = Gtk.Button(label="+ 暂存")
+        btn_quiet.get_style_context().add_class("ak-btn")
+        btn_quiet.connect("clicked", lambda *_: self._finish("stage", copy_intent="none"))
+        btn_row.pack_end(btn_quiet, False, False, 0)
+
+        btn_batch = Gtk.Button(label="CTRL+ENTER 整批")
+        btn_batch.get_style_context().add_class("ak-btn")
+        btn_batch.connect("clicked", lambda *_: self._finish("dispatch", copy_intent="batch"))
+        btn_row.pack_end(btn_batch, False, False, 0)
+
+        btn_stage = Gtk.Button(label="ENTER 复制本条")
         btn_stage.get_style_context().add_class("ak-btn")
         btn_stage.get_style_context().add_class("solid")
-        btn_stage.connect("clicked", lambda *_: self._finish("stage"))
+        btn_stage.connect("clicked", lambda *_: self._finish("stage", copy_intent="single"))
         btn_row.pack_end(btn_stage, False, False, 0)
 
         btn_cancel = Gtk.Button(label="ESC 取消")
@@ -808,7 +859,10 @@ class GtkArknightsPopover:
             self._finish("cancel")
             return True
         if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
-            self._finish("stage")
+            if event.state & Gdk.ModifierType.CONTROL_MASK:
+                self._finish("dispatch", copy_intent="batch")
+            else:
+                self._finish("stage", copy_intent="single")
             return True
         return False
 
@@ -819,14 +873,21 @@ class GtkArknightsPopover:
         cb.set_text(text, -1)
         cb.store()
 
-    def _finish(self, action: str) -> None:
+    def _finish(self, action: str, *, copy_intent: str | None = None) -> None:
         note = self._entry.get_text().strip()
         self._win.hide()
         if action == "cancel":
             return
-        batch = commit_stage_action(self._identity, action=action, note=note)
-        if batch and action in ("stage", "dispatch"):
-            clip = format_clipboard(batch)
+        eff_intent = (
+            copy_intent
+            if copy_intent is not None
+            else ("batch" if action == "dispatch" else "single")
+        )
+        batch = commit_stage_action(
+            self._identity, action=action, note=note, copy_intent=eff_intent
+        )
+        if batch and eff_intent in ("single", "batch"):
+            clip = format_clipboard(batch, intent=eff_intent)
             if clip:
                 with suppress(Exception):
                     self._copy_clipboard(clip)
@@ -976,26 +1037,35 @@ class TkArknightsPopover:
         self._entry = tk.Entry(body, bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Segoe UI", 10))
         self._entry.pack(fill="x", ipady=5, pady=(0, 8))
         self._entry.bind("<Escape>", lambda _e: self._finish("cancel"))
-        self._entry.bind("<Return>", lambda _e: self._finish("stage"))
-        self._entry.bind("<Control-Return>", lambda _e: self._finish("stage"))
+        self._entry.bind("<Return>", lambda _e: self._finish("stage", copy_intent="single"))
+        self._entry.bind("<Control-Return>", lambda _e: self._finish("dispatch", copy_intent="batch"))
 
         btns = tk.Frame(body, bg="#f3f4f6")
         btns.pack(fill="x")
         self._btn_clear = tk.Button(btns, text="CLEAR", bg="#ffffff", fg="#b91c1c", relief="solid", bd=1, font=("Consolas", 8, "bold"), command=lambda: self._finish("clear"))
         self._btn_clear.pack(side="left")
-        tk.Button(btns, text="ENTER 加入队列", bg="#111315", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("stage")).pack(side="right")
-        tk.Button(btns, text="ESC 取消", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("cancel")).pack(side="right", padx=6)
+        tk.Button(btns, text="ENTER 复制本条", bg="#111315", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("stage", copy_intent="single")).pack(side="right")
+        tk.Button(btns, text="CTRL+ENTER 整批", bg="#ffffff", fg="#0098dc", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("dispatch", copy_intent="batch")).pack(side="right", padx=4)
+        tk.Button(btns, text="+暂存", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=6, command=lambda: self._finish("stage", copy_intent="none")).pack(side="right", padx=4)
+        tk.Button(btns, text="ESC 取消", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("cancel")).pack(side="right", padx=4)
 
         root.withdraw()
 
-    def _finish(self, action: str) -> None:
-        note = self._entry.get().strip()
+    def _finish(self, action: str, *, copy_intent: str | None = None) -> None:
+        note = self._entry.get_text().strip() if hasattr(self._entry, "get_text") else self._entry.get().strip()
         self._root.withdraw()
         if action == "cancel":
             return
-        batch = commit_stage_action(self._identity, action=action, note=note)
-        if batch and action in ("stage", "dispatch"):
-            clip = format_clipboard(batch)
+        eff_intent = (
+            copy_intent
+            if copy_intent is not None
+            else ("batch" if action == "dispatch" else "single")
+        )
+        batch = commit_stage_action(
+            self._identity, action=action, note=note, copy_intent=eff_intent
+        )
+        if batch and eff_intent in ("single", "batch"):
+            clip = format_clipboard(batch, intent=eff_intent)
             if clip:
                 with suppress(Exception):
                     self._root.clipboard_clear()
