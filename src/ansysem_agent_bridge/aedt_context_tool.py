@@ -219,11 +219,7 @@ def _show_aedt_staging_popover(
     when tk8.6 is absent (e.g. Rocky/RHEL Linux AEDT runpython).
     """
     cur_batch = _load_vnext_batch(staging_path)
-    staged_n = (
-        len(cur_batch.get("groups") or [])
-        if cur_batch.get("state") == "staging"
-        else 0
-    )
+    staged_n = len(cur_batch.get("groups") or []) if cur_batch.get("state") == "staging" else 0
     label = _group_label_for_index(staged_n)
     sel = identity.get("selection") or {}
     objs = sel.get("hierarchy") or sel.get("objects") or []

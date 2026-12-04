@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from eda_bridge_runtime import ExecutionLedger, RequestEnvelope
+from eda_bridge_runtime import RequestEnvelope
 
 from ansysem_agent_bridge.native_program import _parse_ansys_progress
 from ansysem_agent_bridge.runtime_adapter import DurableAnsysService, _AnsysAdapterBase
@@ -60,7 +60,8 @@ def test_ansys_copy_solve_uses_max_runtime_not_wait_seconds(tmp_path: Path, monk
     )
     monkeypatch.setattr(
         "ansysem_agent_bridge.runtime_adapter.execute_native_program",
-        lambda plan, **_kw: captured_plans.append(plan) or {"program_result": {"ok": True}, "validation_result": {"status": "passed"}},
+        lambda plan, **_kw: captured_plans.append(plan)
+        or {"program_result": {"ok": True}, "validation_result": {"status": "passed"}},
     )
 
     from ansysem_agent_bridge.runtime_adapter import build_runtime
@@ -99,7 +100,9 @@ def test_parse_ansys_progress_extracts_adaptive_pass_and_deltas() -> None:
     assert "Adaptive Pass 4" in p1["detail"]
     assert "0.0241" in p1["detail"]
 
-    p2 = _parse_ansys_progress("PyAEDT INFO: Design setup HFSS Setup 1 solved correctly in 42s\n", "")
+    p2 = _parse_ansys_progress(
+        "PyAEDT INFO: Design setup HFSS Setup 1 solved correctly in 42s\n", ""
+    )
     assert p2["phase"] == "postprocess"
 
 
@@ -179,6 +182,7 @@ def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monke
 
 def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path) -> None:
     import json
+
     from ansysem_agent_bridge.helpers import AnsysCopySolveHelpers
     from ansysem_agent_bridge.native_program import _rewrite_stage_paths, _tail_aedt_solver_progress
 
@@ -195,7 +199,9 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
         def __init__(self) -> None:
             self.name = "HFSS Setup 1"
             self.sweeps = [
-                _FakeSweep("OldWideSweep", {"Enabled": True, "Frequencies": ["1GHz", "2GHz", "3GHz"]}),
+                _FakeSweep(
+                    "OldWideSweep", {"Enabled": True, "Frequencies": ["1GHz", "2GHz", "3GHz"]}
+                ),
             ]
             self.props = {
                 "Data": {
@@ -246,14 +252,19 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
         get_setup=lambda n: fake_setup if n == "HFSS Setup 1" else None,
         analyze_setup=lambda name, cores=1: analyzed_calls.append((name, cores)) or True,
         post=SimpleNamespace(get_solution_data=lambda **kw: fake_sd),
-        export_touchstone=lambda setup, sweep, output_file: Path(output_file).write_text("! ts\n", encoding="utf-8") and output_file,
+        export_touchstone=lambda setup, sweep, output_file: Path(output_file).write_text(
+            "! ts\n", encoding="utf-8"
+        )
+        and output_file,
     )
     helpers = AnsysCopySolveHelpers(
         fake_api,
         {"artifact_root": str(art_root)},
         progress_file=prog_file,
     )
-    cfg = helpers.configure_discrete_sweep(freqs_ghz=[5.0], sweep_name="OnePt5G", disable_others=True)
+    cfg = helpers.configure_discrete_sweep(
+        freqs_ghz=[5.0], sweep_name="OnePt5G", disable_others=True
+    )
     assert cfg["point_count"] == 1
     assert cfg["frequencies"] == ["5GHz"]
     assert cfg["disabled_sweeps"] == ["OldWideSweep"]
@@ -273,7 +284,9 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
     # Check progress.json + .prof + AEDT profile.txt solver tail
     prof_dir = tmp_path / "stage" / "Proj.aedtresults" / "Design.results" / "DV1"
     prof_dir.mkdir(parents=True)
-    (prof_dir / "hfss.prof").write_text("Mesh Generation complete\nAdaptive Pass 5, DeltaS = 0.014\n", encoding="utf-8")
+    (prof_dir / "hfss.prof").write_text(
+        "Mesh Generation complete\nAdaptive Pass 5, DeltaS = 0.014\n", encoding="utf-8"
+    )
     merged_prog = _tail_aedt_solver_progress(tmp_path / "stage", prog_file)
     assert merged_prog is not None
     assert "Adaptive Pass 5" in merged_prog["detail"]
@@ -344,9 +357,12 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
     assert json.loads(prog_file.read_text(encoding="utf-8"))["phase"] == "solving"
 
 
-def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened(tmp_path: Path, monkeypatch) -> None:
+def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened(
+    tmp_path: Path, monkeypatch
+) -> None:
     import sys
     import types
+
     from ansysem_agent_bridge.native_backends import backend_for
     from ansysem_agent_bridge.runtime_adapter import _AnsysAdapterBase
 
@@ -378,7 +394,12 @@ def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened
     fake_site = tmp_path / "fake_site"
     pkg_dir = fake_site / "ansys" / "aedt" / "core" / "generic"
     pkg_dir.mkdir(parents=True)
-    for d in (fake_site / "ansys", fake_site / "ansys" / "aedt", fake_site / "ansys" / "aedt" / "core", pkg_dir):
+    for d in (
+        fake_site / "ansys",
+        fake_site / "ansys" / "aedt",
+        fake_site / "ansys" / "aedt" / "core",
+        pkg_dir,
+    ):
         (d / "__init__.py").write_text("", encoding="utf-8")
     (fake_site / "ansys" / "aedt" / "core" / "__init__.py").write_text(
         "class Desktop:\n"
@@ -427,9 +448,10 @@ def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened
 
 
 def test_sdk_docs_indexes_helpers_and_context_gates_manifest(tmp_path: Path, monkeypatch) -> None:
+    from eda_bridge_runtime.protocol import RequestEnvelope
+
     from ansysem_agent_bridge import sdk_docs
     from ansysem_agent_bridge.runtime_adapter import _AnsysAdapterBase
-    from eda_bridge_runtime.protocol import RequestEnvelope
 
     # 1. sdk_docs finds AnsysCopySolveHelpers methods directly from helpers.py
     docs = sdk_docs.describe("solve_and_extract_sparams", sdk="pyaedt", limit=5)
@@ -437,7 +459,7 @@ def test_sdk_docs_indexes_helpers_and_context_gates_manifest(tmp_path: Path, mon
     names = [r["name"] for r in docs["results"]]
     assert "solve_and_extract_sparams" in names
 
-    # 2. _execute_vnext_context only invokes live manifest probe when include_manifest=True, and caches it
+    # 2. _execute_vnext_context only invokes live manifest probe when include_manifest=True
     monkeypatch.setattr(
         _AnsysAdapterBase,
         "_vnext_manifest_cache_path",
@@ -459,14 +481,21 @@ def test_sdk_docs_indexes_helpers_and_context_gates_manifest(tmp_path: Path, mon
                 "project_path": str(tmp_path / "Sample.aedt"),
                 "design": "D1",
                 "cellview": "Sample:D1",
-                "setups": [{"name": "HFSS Setup 1", "sweeps": [{"name": "Sweep 1", "enabled": True, "points": 21}]}],
+                "setups": [
+                    {
+                        "name": "HFSS Setup 1",
+                        "sweeps": [{"name": "Sweep 1", "enabled": True, "points": 21}],
+                    }
+                ],
                 "excitation_names": ["p1", "p2"],
                 "variables": {"len": "1.2mm"},
             },
         }
 
     adapter = _AnsysAdapterBase()
-    monkeypatch.setattr(adapter, "_aedt_live_subprocess", _fake_subprocess.__get__(adapter, _AnsysAdapterBase))
+    monkeypatch.setattr(
+        adapter, "_aedt_live_subprocess", _fake_subprocess.__get__(adapter, _AnsysAdapterBase)
+    )
 
     req_fast = RequestEnvelope(
         purpose="Fast sync tick",
@@ -496,6 +525,5 @@ def test_sdk_docs_indexes_helpers_and_context_gates_manifest(tmp_path: Path, mon
 
     # Cache invalidation forces fresh probe
     adapter._invalidate_vnext_manifest_cache()
-    res3 = adapter._execute_vnext_context(req_manifest)
+    adapter._execute_vnext_context(req_manifest)
     assert len(calls) == 2
-

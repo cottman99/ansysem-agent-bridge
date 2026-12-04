@@ -13,7 +13,7 @@ from typing import Any
 
 
 def _format_freq_item(item: float | int | str) -> tuple[str, float | None]:
-    if isinstance(item, (int, float)):
+    if isinstance(item, int | float):
         val = float(item)
         return (f"{val:g}GHz", val)
     text = str(item).strip()
@@ -87,7 +87,7 @@ def _sweep_point_count(props: dict[str, Any] | None) -> int | None:
         if cnt is not None:
             return cnt
     freqs = props.get("Frequencies")
-    if isinstance(freqs, (list, tuple)) and len(freqs) > 0:
+    if isinstance(freqs, list | tuple) and len(freqs) > 0:
         return len(freqs)
     if props.get("RangeCount") is not None:
         with suppress(Exception):
@@ -108,11 +108,11 @@ def _col_as_float_list(value: Any) -> list[float]:
         return [float(x) for x in col]
     if hasattr(value, "tolist"):
         raw = value.tolist()
-        if raw and isinstance(raw[0], (list, tuple)):
+        if raw and isinstance(raw[0], list | tuple):
             return [float(row[-1]) for row in raw]
         return [float(x) for x in raw]
-    if isinstance(value, (list, tuple)):
-        if value and isinstance(value[0], (list, tuple)):
+    if isinstance(value, list | tuple):
+        if value and isinstance(value[0], list | tuple):
             return [float(row[-1]) for row in value]
         return [float(x) for x in value]
     return [float(x) for x in list(value)]
@@ -202,7 +202,7 @@ class AnsysCopySolveHelpers:
         sweep_name: str = "VnextDiscreteSweep",
         disable_others: bool = True,
     ) -> dict[str, Any]:
-        """Create or update an exact Discrete frequency sweep without leaving stray default points."""
+        """Create or update an exact Discrete frequency sweep without leaving stray points."""
         setup = self._resolve_setup(setup_name)
         formatted = [_format_freq_item(f) for f in freqs_ghz]
         freq_strs = [item[0] for item in formatted]
@@ -211,7 +211,9 @@ class AnsysCopySolveHelpers:
 
         disabled: list[str] = []
         sweeps = list(getattr(setup, "sweeps", None) or [])
-        setup_data = setup.props.get("Data") if isinstance(getattr(setup, "props", None), dict) else None
+        setup_data = (
+            setup.props.get("Data") if isinstance(getattr(setup, "props", None), dict) else None
+        )
 
         if disable_others:
             for sw in sweeps:
@@ -219,7 +221,11 @@ class AnsysCopySolveHelpers:
                     continue
                 sw_props = getattr(sw, "props", None)
                 if isinstance(sw_props, dict):
-                    if isinstance(sw_props.get("Properties"), dict) or "FreqSweepType" in sw_props or "Sweeps" in sw_props:
+                    if (
+                        isinstance(sw_props.get("Properties"), dict)
+                        or "FreqSweepType" in sw_props
+                        or "Sweeps" in sw_props
+                    ):
                         sw_props.setdefault("Properties", {})["Enable"] = "false"
                     if "Enabled" in sw_props or not (
                         isinstance(sw_props.get("Properties"), dict) or "FreqSweepType" in sw_props
@@ -250,7 +256,13 @@ class AnsysCopySolveHelpers:
                     {"Variable": target_sw.name, "OffsetF1": False, "Synchronize": 0},
                 )["Data"] = " ".join(freq_strs)
             else:
-                for legacy_key in ("RangeStart", "RangeEnd", "RangeStep", "RangeCount", "RangeSamples"):
+                for legacy_key in (
+                    "RangeStart",
+                    "RangeEnd",
+                    "RangeStep",
+                    "RangeCount",
+                    "RangeSamples",
+                ):
                     target_props.pop(legacy_key, None)
                 target_props["Type"] = "Discrete"
                 target_props["Enabled"] = True
@@ -281,9 +293,11 @@ class AnsysCopySolveHelpers:
     def preflight_summary(
         self, setup_name: str | None = None, *, cores: int | None = None
     ) -> dict[str, Any]:
-        """Inspect enabled sweeps and point count, broadcasting an immediate pre-solve status line."""
+        """Inspect enabled sweeps and point count, broadcasting an immediate pre-solve status."""
         setup = self._resolve_setup(setup_name)
-        setup_data = setup.props.get("Data") if isinstance(getattr(setup, "props", None), dict) else None
+        setup_data = (
+            setup.props.get("Data") if isinstance(getattr(setup, "props", None), dict) else None
+        )
         enabled_info: list[dict[str, Any]] = []
         total_points = 0
         for sw in list(getattr(setup, "sweeps", None) or []):
@@ -338,7 +352,7 @@ class AnsysCopySolveHelpers:
         cores: int = 4,
         export_touchstone: bool = True,
     ) -> dict[str, Any]:
-        """Solve HFSS setup with preflight telemetry, extract S-params safely, and save JSON/.sNp artifacts."""
+        """Solve HFSS setup with telemetry, extract S-params safely, and save JSON/.sNp files."""
         setup = self._resolve_setup(setup_name)
         preflight = self.preflight_summary(setup.name, cores=cores)
         ok = self._api.analyze_setup(setup.name, cores=cores)
@@ -362,7 +376,9 @@ class AnsysCopySolveHelpers:
             else:
                 raise ValueError("No excitation ports found and no expressions provided")
 
-        self.emit_progress("postprocess", f"Extracting S-parameters from {setup.name} : {chosen_sweep}")
+        self.emit_progress(
+            "postprocess", f"Extracting S-parameters from {setup.name} : {chosen_sweep}"
+        )
         sd = self._api.post.get_solution_data(
             expressions=chosen_exprs,
             setup_sweep_name=f"{setup.name} : {chosen_sweep}",
@@ -376,7 +392,7 @@ class AnsysCopySolveHelpers:
         max_mag = 0.0
         for expr, (reals, imags) in parsed.items():
             pts: list[dict[str, float]] = []
-            for idx, (re_v, im_v) in enumerate(zip(reals, imags)):
+            for idx, (re_v, im_v) in enumerate(zip(reals, imags, strict=False)):
                 mag = math.hypot(re_v, im_v)
                 max_mag = max(max_mag, mag)
                 mag_db = round(20.0 * math.log10(max(mag, 1e-15)), 4)
@@ -412,7 +428,9 @@ class AnsysCopySolveHelpers:
                 elif ts_candidate.is_file():
                     touchstone_path = str(ts_candidate)
             if touchstone_path is None:
-                touchstone_warning = "export_touchstone did not produce a file; sparams.json remains authoritative"
+                touchstone_warning = (
+                    "export_touchstone did not produce a file; sparams.json remains authoritative"
+                )
 
         summary_metrics: dict[str, float] = {}
         for expr, pts in sparams.items():
@@ -431,5 +449,7 @@ class AnsysCopySolveHelpers:
             **({"touchstone_path": touchstone_path} if touchstone_path else {}),
             **({"touchstone_warning": touchstone_warning} if touchstone_warning else {}),
         }
-        sparams_json_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        sparams_json_path.write_text(
+            json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         return out

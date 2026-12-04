@@ -172,7 +172,11 @@ def format_clipboard(batch: dict[str, Any], *, intent: str = "batch") -> str:
         last = groups[-1]
         return format_selection_handle(last, include_note=bool(last.get("note")))
     lines = [format_selection_handle(g, include_note=True) for g in groups]
-    refs = [str(g.get("ref_id") or g.get("label") or "").strip() for g in groups if g.get("ref_id") or g.get("label")]
+    refs = [
+        str(g.get("ref_id") or g.get("label") or "").strip()
+        for g in groups
+        if g.get("ref_id") or g.get("label")
+    ]
     lines.append(
         f"(Use eda.context(refs={json.dumps(refs)}) to resolve exact objects & bundle SHA-256 fingerprints.)"
     )
@@ -227,7 +231,12 @@ def commit_stage_action(
         elif isinstance(sel.get("objects"), list) and sel["objects"]:
             items = [{"name": str(n), "type": "canvas_object"} for n in sel["objects"][:32]]
         elif isinstance(sel.get("path"), list) and sel["path"]:
-            items = [{"path": "/".join(str(p) for p in sel["path"]), "type": str(sel.get("source") or "tree")}]
+            items = [
+                {
+                    "path": "/".join(str(p) for p in sel["path"]),
+                    "type": str(sel.get("source") or "tree"),
+                }
+            ]
 
         groups = list(batch.get("groups") or [])
         idx = len(groups)
@@ -276,9 +285,7 @@ def commit_stage_action(
         return batch
 
 
-def remove_staged_group(
-    group_id: str, *, staging_path: Path | None = None
-) -> dict[str, Any]:
+def remove_staged_group(group_id: str, *, staging_path: Path | None = None) -> dict[str, Any]:
     """Delete one staged group by group_id from shared queue-<display>.json (< 0.5 ms)."""
     target = staging_path or staging_file_path()
     with queue_flock(target):
@@ -543,7 +550,11 @@ class X11AedtHotkeyWatcher(threading.Thread):
                 if prop_ptr.value:
                     x11.XFree(prop_ptr)
                 return 0, b""
-            unit = 8 if act_fmt.value == 32 and ctypes.sizeof(ctypes.c_ulong) == 8 else max(1, act_fmt.value // 8)
+            unit = (
+                8
+                if act_fmt.value == 32 and ctypes.sizeof(ctypes.c_ulong) == 8
+                else max(1, act_fmt.value // 8)
+            )
             raw = ctypes.string_at(prop_ptr.value, nitems.value * unit)
             x11.XFree(prop_ptr)
             return act_fmt.value, raw
@@ -1025,34 +1036,103 @@ class TkArknightsPopover:
         hdr = tk.Frame(col, bg="#ffffff", padx=10, pady=6)
         hdr.pack(fill="x")
         self._hdr = hdr
-        self._badge = tk.Label(hdr, text="A组", bg="#111315", fg="#ffffff", font=("Consolas", 9, "bold"), padx=6, pady=1)
+        self._badge = tk.Label(
+            hdr,
+            text="A组",
+            bg="#111315",
+            fg="#ffffff",
+            font=("Consolas", 9, "bold"),
+            padx=6,
+            pady=1,
+        )
         self._badge.pack(side="left")
-        self._sel_lbl = tk.Label(hdr, text="READY", bg="#ffffff", fg="#111315", font=("Segoe UI", 9, "bold"), padx=8)
+        self._sel_lbl = tk.Label(
+            hdr, text="READY", bg="#ffffff", fg="#111315", font=("Segoe UI", 9, "bold"), padx=8
+        )
         self._sel_lbl.pack(side="left", fill="x", expand=True)
-        self._staged_lbl = tk.Label(hdr, text="00 STAGED", bg="#ffffff", fg="#0098dc", font=("Consolas", 9, "bold"))
+        self._staged_lbl = tk.Label(
+            hdr, text="00 STAGED", bg="#ffffff", fg="#0098dc", font=("Consolas", 9, "bold")
+        )
         self._staged_lbl.pack(side="right")
 
         body = tk.Frame(col, bg="#f3f4f6", padx=10, pady=8)
         body.pack(fill="both", expand=True)
-        self._entry = tk.Entry(body, bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Segoe UI", 10))
+        self._entry = tk.Entry(
+            body, bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Segoe UI", 10)
+        )
         self._entry.pack(fill="x", ipady=5, pady=(0, 8))
         self._entry.bind("<Escape>", lambda _e: self._finish("cancel"))
         self._entry.bind("<Return>", lambda _e: self._finish("stage", copy_intent="single"))
-        self._entry.bind("<Control-Return>", lambda _e: self._finish("dispatch", copy_intent="batch"))
+        self._entry.bind(
+            "<Control-Return>", lambda _e: self._finish("dispatch", copy_intent="batch")
+        )
 
         btns = tk.Frame(body, bg="#f3f4f6")
         btns.pack(fill="x")
-        self._btn_clear = tk.Button(btns, text="CLEAR", bg="#ffffff", fg="#b91c1c", relief="solid", bd=1, font=("Consolas", 8, "bold"), command=lambda: self._finish("clear"))
+        self._btn_clear = tk.Button(
+            btns,
+            text="CLEAR",
+            bg="#ffffff",
+            fg="#b91c1c",
+            relief="solid",
+            bd=1,
+            font=("Consolas", 8, "bold"),
+            command=lambda: self._finish("clear"),
+        )
         self._btn_clear.pack(side="left")
-        tk.Button(btns, text="ENTER 复制本条", bg="#111315", fg="#ffffff", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("stage", copy_intent="single")).pack(side="right")
-        tk.Button(btns, text="CTRL+ENTER 整批", bg="#ffffff", fg="#0098dc", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("dispatch", copy_intent="batch")).pack(side="right", padx=4)
-        tk.Button(btns, text="+暂存", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=6, command=lambda: self._finish("stage", copy_intent="none")).pack(side="right", padx=4)
-        tk.Button(btns, text="ESC 取消", bg="#ffffff", fg="#111315", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=8, command=lambda: self._finish("cancel")).pack(side="right", padx=4)
+        tk.Button(
+            btns,
+            text="ENTER 复制本条",
+            bg="#111315",
+            fg="#ffffff",
+            relief="solid",
+            bd=1,
+            font=("Consolas", 8, "bold"),
+            padx=8,
+            command=lambda: self._finish("stage", copy_intent="single"),
+        ).pack(side="right")
+        tk.Button(
+            btns,
+            text="CTRL+ENTER 整批",
+            bg="#ffffff",
+            fg="#0098dc",
+            relief="solid",
+            bd=1,
+            font=("Consolas", 8, "bold"),
+            padx=8,
+            command=lambda: self._finish("dispatch", copy_intent="batch"),
+        ).pack(side="right", padx=4)
+        tk.Button(
+            btns,
+            text="+暂存",
+            bg="#ffffff",
+            fg="#111315",
+            relief="solid",
+            bd=1,
+            font=("Consolas", 8, "bold"),
+            padx=6,
+            command=lambda: self._finish("stage", copy_intent="none"),
+        ).pack(side="right", padx=4)
+        tk.Button(
+            btns,
+            text="ESC 取消",
+            bg="#ffffff",
+            fg="#111315",
+            relief="solid",
+            bd=1,
+            font=("Consolas", 8, "bold"),
+            padx=8,
+            command=lambda: self._finish("cancel"),
+        ).pack(side="right", padx=4)
 
         root.withdraw()
 
     def _finish(self, action: str, *, copy_intent: str | None = None) -> None:
-        note = self._entry.get_text().strip() if hasattr(self._entry, "get_text") else self._entry.get().strip()
+        note = (
+            self._entry.get_text().strip()
+            if hasattr(self._entry, "get_text")
+            else self._entry.get().strip()
+        )
         self._root.withdraw()
         if action == "cancel":
             return
@@ -1088,9 +1168,36 @@ class TkArknightsPopover:
             g_lbl, g_detail = format_group_row_text(g)
             r = tk.Frame(self._staged_rows, bg="#ffffff", padx=10, pady=3)
             r.pack(fill="x")
-            tk.Label(r, text=g_lbl, bg="#ffffff", fg="#b45309", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=4).pack(side="left")
-            tk.Label(r, text=g_detail[:54], bg="#ffffff", fg="#111315", font=("Segoe UI", 8), anchor="w", padx=6).pack(side="left", fill="x", expand=True)
-            tk.Button(r, text="×", bg="#ffffff", fg="#7c828c", relief="solid", bd=1, font=("Consolas", 8, "bold"), padx=3, command=lambda _gid=gid: self._remove_group(_gid)).pack(side="right")
+            tk.Label(
+                r,
+                text=g_lbl,
+                bg="#ffffff",
+                fg="#b45309",
+                relief="solid",
+                bd=1,
+                font=("Consolas", 8, "bold"),
+                padx=4,
+            ).pack(side="left")
+            tk.Label(
+                r,
+                text=g_detail[:54],
+                bg="#ffffff",
+                fg="#111315",
+                font=("Segoe UI", 8),
+                anchor="w",
+                padx=6,
+            ).pack(side="left", fill="x", expand=True)
+            tk.Button(
+                r,
+                text="×",
+                bg="#ffffff",
+                fg="#7c828c",
+                relief="solid",
+                bd=1,
+                font=("Consolas", 8, "bold"),
+                padx=3,
+                command=lambda _gid=gid: self._remove_group(_gid),
+            ).pack(side="right")
 
         label, summary = summarize_identity(self._identity, staged_n)
         self._badge.config(text=label)
@@ -1205,7 +1312,12 @@ def _run_tcp_server(
                 else:
                     cmd = str(msg.get("cmd") or "show")
                     if cmd == "ping":
-                        resp = {"ok": True, "pid": os.getpid(), "backend": ui.backend, "hotkey": hotkey}
+                        resp = {
+                            "ok": True,
+                            "pid": os.getpid(),
+                            "backend": ui.backend,
+                            "hotkey": hotkey,
+                        }
                     elif cmd == "quit":
                         resp = {"ok": True}
                         ui.quit()
@@ -1255,10 +1367,18 @@ def _load_configured_hotkey() -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pre-warmed Arknights popover daemon for AEDT")
-    parser.add_argument("--hotkey", default=None, help="Optional AEDT-scoped hotkey, e.g. Alt+Shift+A")
-    parser.add_argument("--grpc-python", default=None, help="Bridge Python executable for Plan 4 warm gRPC")
-    parser.add_argument("--ansysem-root", default=None, help="ANSYSEM_ROOT261 path for Plan 4 warm gRPC")
-    parser.add_argument("--gcc-lib", default=None, help="Optional LD_LIBRARY_PATH for Plan 4 warm gRPC")
+    parser.add_argument(
+        "--hotkey", default=None, help="Optional AEDT-scoped hotkey, e.g. Alt+Shift+A"
+    )
+    parser.add_argument(
+        "--grpc-python", default=None, help="Bridge Python executable for Plan 4 warm gRPC"
+    )
+    parser.add_argument(
+        "--ansysem-root", default=None, help="ANSYSEM_ROOT261 path for Plan 4 warm gRPC"
+    )
+    parser.add_argument(
+        "--gcc-lib", default=None, help="Optional LD_LIBRARY_PATH for Plan 4 warm gRPC"
+    )
     args = parser.parse_args(argv)
 
     hotkey = args.hotkey if args.hotkey is not None else _load_configured_hotkey()
@@ -1280,6 +1400,7 @@ def main(argv: list[str] | None = None) -> int:
 
     watcher: X11AedtHotkeyWatcher | None = None
     if hotkey and os.name == "posix":
+
         def _on_hotkey(aedt_pid: int | None) -> None:
             try:
                 ident = grpc_proxy.capture(pid=aedt_pid)

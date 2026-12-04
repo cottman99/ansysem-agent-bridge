@@ -25,9 +25,9 @@ def test_parse_hotkey_modifiers() -> None:
 def test_commit_stage_action_and_clipboard(tmp_path: Path) -> None:
     staging_path = tmp_path / "vnext-staging.json"
     ident = {
-        "project": "/tmp/Diff_Via.aedt",
-        "project_name": "Diff_Via",
-        "design": "diffViaNominal",
+        "project": "/tmp/Demo_Via.aedt",
+        "project_name": "Demo_Via",
+        "design": "Design1",
         "selection": {"source": "canvas", "objects": ["line_3"], "hierarchy": ["line_3"]},
     }
     b1 = popover_daemon.commit_stage_action(
@@ -39,11 +39,11 @@ def test_commit_stage_action_and_clipboard(tmp_path: Path) -> None:
     assert b1["copy_seq"] == 1
     assert len(b1["groups"]) == 1
     assert b1["groups"][0]["ref_id"] == "S1"
-    assert b1["groups"][0]["handle"] == "[@eda:S1 Diff_Via/line_3]"
+    assert b1["groups"][0]["handle"] == "[@eda:S1 Demo_Via/line_3]"
     assert b1["groups"][0]["label"] == "#1"
     assert b1["groups"][0]["note"] == "sweep w2"
     clip_single = popover_daemon.format_clipboard(b1, intent="single")
-    assert clip_single == "[@eda:S1 Diff_Via/line_3] sweep w2"
+    assert clip_single == "[@eda:S1 Demo_Via/line_3] sweep w2"
 
     b_quiet = popover_daemon.commit_stage_action(
         ident, action="stage", note="quiet item", copy_intent="none", staging_path=staging_path
@@ -64,8 +64,8 @@ def test_commit_stage_action_and_clipboard(tmp_path: Path) -> None:
     assert b2["groups"][2]["ref_id"] == "S3"
 
     clip = popover_daemon.format_clipboard(b2, intent="batch")
-    assert "[@eda:S1 Diff_Via/line_3]" in clip
-    assert "[@eda:S3 Diff_Via/line_3]" in clip
+    assert "[@eda:S1 Demo_Via/line_3]" in clip
+    assert "[@eda:S3 Demo_Via/line_3]" in clip
     assert "eda.context(refs=" in clip
 
     # Removing first group re-labels remaining group cleanly while preserving immutable S2/S3
@@ -112,7 +112,7 @@ def test_tcp_loopback_dispatch_sub_millisecond(tmp_path: Path) -> None:
                         {
                             "token": "tok-123",
                             "cmd": "show",
-                            "identity": {"project_name": "Diff_Via", "design": "diffViaNominal"},
+                            "identity": {"project_name": "Demo_Via", "design": "Design1"},
                         }
                     )
                     + "\n"
@@ -122,7 +122,7 @@ def test_tcp_loopback_dispatch_sub_millisecond(tmp_path: Path) -> None:
         assert resp["ok"] is True
         assert resp["queued_ms"] < 50.0
         assert len(shown) == 1
-        assert shown[0]["project_name"] == "Diff_Via"
+        assert shown[0]["project_name"] == "Demo_Via"
     finally:
         srv.close()
 
@@ -182,10 +182,5 @@ def test_context_addin_installs_direct_ironpython_fast_stage_launcher(
     assert "extension_error_handler" not in text
     assert "_send_to_daemon" in text
     assert (
-        tmp_path
-        / "Toolkits"
-        / "Project"
-        / "StageSelectionforAgent"
-        / "Lib"
-        / "popover_daemon.py"
+        tmp_path / "Toolkits" / "Project" / "StageSelectionforAgent" / "Lib" / "popover_daemon.py"
     ).is_file()

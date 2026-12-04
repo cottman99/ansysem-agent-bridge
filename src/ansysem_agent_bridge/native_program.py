@@ -51,26 +51,32 @@ def _parse_ansys_progress(stdout_tail: str, stderr_tail: str) -> dict[str, Any]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     phase = "running"
     detail = ""
-    if any("Design setup" in l and "solved correctly" in l for l in lines):
+    if any("Design setup" in line and "solved correctly" in line for line in lines):
         phase = "postprocess"
         detail = "Solved setup; extracting solution data"
-    elif any("Solving design setup" in l for l in lines):
+    elif any("Solving design setup" in line for line in lines):
         phase = "solving"
-        for l in reversed(lines):
-            if "Solving design setup" in l:
-                detail = l
+        for line in reversed(lines):
+            if "Solving design setup" in line:
+                detail = line
                 break
-    elif any("Creating mesh" in l or "Meshing" in l or "Mesh Generation" in l for l in lines):
+    elif any(
+        "Creating mesh" in line or "Meshing" in line or "Mesh Generation" in line for line in lines
+    ):
         phase = "meshing"
         detail = "Generating EM mesh"
-    elif any("been opened" in l or "Loaded" in l for l in lines):
+    elif any("been opened" in line or "Loaded" in line for line in lines):
         phase = "opened"
         detail = "Project opened in Ansys worker"
-    elif any("Launching AEDT server" in l or "Initializing new Desktop" in l for l in lines):
+    elif any(
+        "Launching AEDT server" in line or "Initializing new Desktop" in line for line in lines
+    ):
         phase = "launching"
         detail = "Launching Ansys Desktop gRPC worker"
-    for l in reversed(lines):
-        m_pass = re.search(r"Adaptive Pass\s+(\d+)(?:.*?Delta\s*S\s*=?\s*([0-9.eE+-]+))?", l, re.I)
+    for line in reversed(lines):
+        m_pass = re.search(
+            r"Adaptive Pass\s+(\d+)(?:.*?Delta\s*S\s*=?\s*([0-9.eE+-]+))?", line, re.I
+        )
         if m_pass:
             phase = "solving"
             detail = (
@@ -79,29 +85,36 @@ def _parse_ansys_progress(stdout_tail: str, stderr_tail: str) -> dict[str, Any]:
                 else f"Adaptive Pass {m_pass.group(1)}"
             )
             break
-        m_name_pass = re.search(r"Name='(Adaptive Pass[^']*|\s*Pass\s*\d+[^']*)'", l, re.I)
+        m_name_pass = re.search(r"Name='(Adaptive Pass[^']*|\s*Pass\s*\d+[^']*)'", line, re.I)
         if m_name_pass:
             phase = "solving"
             detail = m_name_pass.group(1).strip()
             break
-        m_name_freq = re.search(r"Name='Frequency\s*-\s*([^']+)'", l, re.I)
+        m_name_freq = re.search(r"Name='Frequency\s*-\s*([^']+)'", line, re.I)
         if m_name_freq:
             phase = "sweep"
             detail = f"Solving frequency {m_name_freq.group(1).strip()}"
             break
-        m_name_mesh = re.search(r"Name='(Initial Mesh[^']*|Mesh[^']*)'", l, re.I)
+        m_name_mesh = re.search(r"Name='(Initial Mesh[^']*|Mesh[^']*)'", line, re.I)
         if m_name_mesh:
             phase = "meshing"
             detail = m_name_mesh.group(1).strip()
             break
-        m_sweep = re.search(r"(?:Sweep|Frequency)\s+.*?(\d+\s*/\s*\d+|\d+(?:\.\d+)?\s*(?:GHz|MHz|%))", l, re.I)
+        m_sweep = re.search(
+            r"(?:Sweep|Frequency)\s+.*?(\d+\s*/\s*\d+|\d+(?:\.\d+)?\s*(?:GHz|MHz|%))",
+            line,
+            re.I,
+        )
         if m_sweep:
             phase = "sweep"
-            detail = l[:120]
+            detail = line[:120]
             break
-        if any(tok in l for tok in ("Matrix Solve", "Mesh Generation", "Converged", "Discrete Sweep")):
+        if any(
+            tok in line
+            for tok in ("Matrix Solve", "Mesh Generation", "Converged", "Discrete Sweep")
+        ):
             phase = "solving"
-            detail = l[:120]
+            detail = line[:120]
             break
     out: dict[str, Any] = {"phase": phase}
     if detail:
@@ -112,7 +125,7 @@ def _parse_ansys_progress(stdout_tail: str, stderr_tail: str) -> dict[str, Any]:
 def _tail_aedt_solver_progress(
     stage_root: Path | None, progress_file: Path | None
 ) -> dict[str, Any] | None:
-    """Read structured preflight/progress JSON and newest HFSS profile.txt/.prof/.log under stage_root."""
+    """Read structured preflight/progress JSON and newest solver profile under stage_root."""
     prog_data: dict[str, Any] = {}
     if progress_file is not None and progress_file.is_file():
         with suppress(Exception):
@@ -148,7 +161,11 @@ def _tail_aedt_solver_progress(
     prof_detail = str(prof_parsed.get("detail") or "").strip()
     prof_phase = str(prof_parsed.get("phase") or "").strip()
     phase = str(prog_data.get("phase") or prof_phase or "").strip()
-    if prof_detail and prof_detail != preflight_detail and prof_phase in {"solving", "sweep", "meshing"}:
+    if (
+        prof_detail
+        and prof_detail != preflight_detail
+        and prof_phase in {"solving", "sweep", "meshing"}
+    ):
         if preflight_detail:
             detail = f"{preflight_detail} | {prof_detail}"[:140]
         else:
@@ -241,11 +258,19 @@ def execute_native_program(
         encoding="utf-8",
     )
     try:
-        is_isolated = plan["mode"] != "live" and plan["transaction"]["strategy"] == "adapter_staging"
+        is_isolated = (
+            plan["mode"] != "live" and plan["transaction"]["strategy"] == "adapter_staging"
+        )
         watch_dirs = [run_dir]
         if stage_root is not None:
             watch_dirs.append(stage_root)
-        emit_progress({"phase": "starting", "detail": "Starting isolated Ansys worker", "elapsed_seconds": 0.0})
+        emit_progress(
+            {
+                "phase": "starting",
+                "detail": "Starting isolated Ansys worker",
+                "elapsed_seconds": 0.0,
+            }
+        )
 
         def _on_progress(raw: dict[str, Any]) -> None:
             solver_prog = _tail_aedt_solver_progress(stage_root, progress_file)
@@ -351,7 +376,9 @@ def execute_bound_program(
         if not live:
             if stage_dir is None:
                 parent = (
-                    output.parent if output else agent_home(ensure=True) / "runtime" / "native-stages"
+                    output.parent
+                    if output
+                    else agent_home(ensure=True) / "runtime" / "native-stages"
                 )
                 stage_dir = parent / (".native-" + uuid.uuid4().hex)
             stage_dir.mkdir(parents=True, exist_ok=True)
@@ -440,7 +467,11 @@ def execute_bound_program(
         # Rewrite path references in JSON artifacts and emit summary.json before promotion.
         if replacements:
             for item in artifacts.iterdir():
-                if item.is_file() and item.suffix.lower() == ".json" and item.stat().st_size < 2_097_152:
+                if (
+                    item.is_file()
+                    and item.suffix.lower() == ".json"
+                    and item.stat().st_size < 2_097_152
+                ):
                     with suppress(Exception):
                         text = item.read_text(encoding="utf-8")
                         rewritten = text

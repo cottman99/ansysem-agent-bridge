@@ -299,7 +299,11 @@ class _AnsysAdapterBase:
                 or target.get("project")
                 or "unresolved"
             )
-            canonical = os.path.normcase(str(Path(str(source)).expanduser().resolve())) if source != "unresolved" else "unresolved"
+            canonical = (
+                os.path.normcase(str(Path(str(source)).expanduser().resolve()))
+                if source != "unresolved"
+                else "unresolved"
+            )
             patch_id = str(resolved.payload.get("patch_id") or resolved.request_id)
             return (f"ansys-electronics-desktop:copy_solve:{canonical}:{patch_id}",)
         resource = resolved.payload.get("resource_id") or target.get("resource_id")
@@ -1130,7 +1134,7 @@ class _AnsysAdapterBase:
             return None
         ts = entry.get("cached_at")
         manifest = entry.get("manifest")
-        if not isinstance(ts, (int, float)) or not isinstance(manifest, dict):
+        if not isinstance(ts, int | float) or not isinstance(manifest, dict):
             return None
         if (time.time() - float(ts)) > ttl_seconds:
             return None
@@ -1181,20 +1185,27 @@ class _AnsysAdapterBase:
             except Exception:
                 version = ""
 
-        from .popover_daemon import _load_batch_unlocked, _write_private_json, queue_flock, staging_file_path
+        from .popover_daemon import (
+            _load_batch_unlocked,
+            _write_private_json,
+            queue_flock,
+            staging_file_path,
+        )
 
         display = request.target.get("display") or os.environ.get("DISPLAY")
         staging_path = staging_file_path(display=display)
         staged_batch = None
         dismissed_ids = {
-            str(gid)
-            for gid in ((request.payload or {}).get("dismissed_origin_ids") or [])
-            if gid
+            str(gid) for gid in ((request.payload or {}).get("dismissed_origin_ids") or []) if gid
         }
         with queue_flock(staging_path):
             if staging_path.is_file():
                 staged_batch = _load_batch_unlocked(staging_path)
-            if dismissed_ids and isinstance(staged_batch, dict) and isinstance(staged_batch.get("groups"), list):
+            if (
+                dismissed_ids
+                and isinstance(staged_batch, dict)
+                and isinstance(staged_batch.get("groups"), list)
+            ):
                 orig_groups = staged_batch["groups"]
                 kept = [g for g in orig_groups if str(g.get("group_id") or "") not in dismissed_ids]
                 if len(kept) != len(orig_groups):
@@ -1224,7 +1235,9 @@ class _AnsysAdapterBase:
             "version": version,
         }
         if bool((request.payload or {}).get("include_manifest")):
-            cache_key = f"{display or ''}|{version}|{request.target.get('workspace') or ''}|{request.target.get('cellview') or ''}"
+            ws_key = request.target.get("workspace") or ""
+            cv_key = request.target.get("cellview") or ""
+            cache_key = f"{display or ''}|{version}|{ws_key}|{cv_key}"
             manifest = self._read_vnext_manifest_cache(cache_key)
             if manifest is None:
                 try:
@@ -1292,7 +1305,7 @@ class _AnsysAdapterBase:
         req_payload: dict[str, Any],
         wait_sec: int = 60,
     ) -> dict[str, Any]:
-        """Run a fast synchronous inspect, live_patch, or rollback action on the live AEDT gRPC session."""
+        """Run a fast synchronous inspect, live_patch, or rollback action on live AEDT gRPC."""
         inst = None
         try:
             inst = select_installation(request.target.get("version"))
@@ -1381,12 +1394,16 @@ try:
         raise RuntimeError(
             f"Project {proj_name!r} is not open in live AEDT (open projects: {open_projs}). "
             "To inspect completed copy_solve outputs, read the promoted artifact_root files "
-            "(summary.json / sparams.json / .sNp) instead of calling eda_inspect, or open the project first."
+            "(summary.json / sparams.json / .sNp) instead of eda_inspect, or open the project."
         )
     if not proj_name:
         proj_name = open_projs[0] if open_projs else ""
     if proj_name and not design_name:
-        raw_designs = desktop.design_list(proj_name) if callable(desktop.design_list) else desktop.design_list
+        raw_designs = (
+            desktop.design_list(proj_name)
+            if callable(desktop.design_list)
+            else desktop.design_list
+        )
         designs = list(raw_designs or [])
         design_name = designs[0] if designs else ""
     app = None
@@ -1400,7 +1417,8 @@ try:
                 raise RuntimeError(attach_reason) from exc
     elif action in {"inspect", "live_patch"}:
         raise RuntimeError(
-            f"Could not resolve open AEDT project/design in live session (open projects: {open_projs}, cellview: {cv!r})."
+            f"Could not resolve open AEDT project/design "
+            f"(open projects: {open_projs}, cellview: {cv!r})."
         )
     if action == "rollback":
         rb_mode = req.get("rollback_mode")
@@ -1415,7 +1433,14 @@ try:
             if not undone:
                 oproj = desktop.odesktop.SetActiveProject(proj_name)
                 oproj.Undo()
-            out = {"ok": True, "rolled_back": True, "rollback_mode": "aedt_undo", "project": proj_name, "design": design_name, "elapsed_ms": round((time.monotonic() - started) * 1000, 3)}
+            out = {
+                "ok": True,
+                "rolled_back": True,
+                "rollback_mode": "aedt_undo",
+                "project": proj_name,
+                "design": design_name,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+            }
         elif rb_mode == "delete_branch":
             branch_design = req.get("branch_name") or design_name
             fallback = req.get("source_design")
@@ -1427,7 +1452,14 @@ try:
                 ok_del = True
             if not ok_del:
                 raise RuntimeError(f"Failed to delete AEDT branch design {branch_design!r}")
-            out = {"ok": True, "rolled_back": True, "rollback_mode": "delete_branch", "project": proj_name, "design": fallback or "", "elapsed_ms": round((time.monotonic() - started) * 1000, 3)}
+            out = {
+                "ok": True,
+                "rolled_back": True,
+                "rollback_mode": "delete_branch",
+                "project": proj_name,
+                "design": fallback or "",
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+            }
         else:
             raise RuntimeError(f"Unsupported AEDT live rollback_mode: {rb_mode!r}")
     elif action == "manifest":
@@ -1441,10 +1473,12 @@ try:
             inner = props.get("Properties") if isinstance(props.get("Properties"), dict) else None
             if inner is not None and "Enable" in inner:
                 en = inner.get("Enable")
-                enabled = en if isinstance(en, bool) else str(en).strip().lower() in {"true", "1", "yes"}
+                en_str = str(en).strip().lower()
+                enabled = en if isinstance(en, bool) else en_str in {"true", "1", "yes"}
             elif "Enabled" in props:
                 en = props.get("Enabled")
-                enabled = en if isinstance(en, bool) else str(en).strip().lower() in {"true", "1", "yes"}
+                en_str = str(en).strip().lower()
+                enabled = en if isinstance(en, bool) else en_str in {"true", "1", "yes"}
             sweeps_blk = props.get("Sweeps") if isinstance(props.get("Sweeps"), dict) else None
             if sweeps_blk is not None and sweeps_blk.get("Data") is not None:
                 spec_text = str(sweeps_blk.get("Data") or "").strip()
@@ -1456,11 +1490,13 @@ try:
             elif props.get("RangeCount") is not None:
                 with contextlib.suppress(Exception):
                     points = int(props.get("RangeCount"))
-                spec_text = " ".join(
-                    str(x)
-                    for x in (props.get("RangeType"), props.get("RangeStart"), props.get("RangeEnd"), props.get("RangeCount"))
-                    if x is not None
+                spec_parts = (
+                    props.get("RangeType"),
+                    props.get("RangeStart"),
+                    props.get("RangeEnd"),
+                    props.get("RangeCount"),
                 )
+                spec_text = " ".join(str(x) for x in spec_parts if x is not None)
             if points is None and spec_text:
                 toks = [t for t in spec_text.replace(";", " ").replace(",", " ").split() if t]
                 if toks and toks[0].upper() in {"LINC", "DEC", "LOG"} and len(toks) >= 4:
@@ -1469,13 +1505,21 @@ try:
                 elif toks and toks[0].upper() == "LIN" and len(toks) >= 4:
                     with contextlib.suppress(Exception):
                         def _to_hz(s):
-                            m = re.fullmatch(r"([+-]?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*([A-Za-z]*)", str(s).strip())
+                            pat = r"([+-]?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*([A-Za-z]*)"
+                            m = re.fullmatch(pat, str(s).strip())
                             if not m:
                                 raise ValueError(s)
                             val = float(m.group(1))
                             unit = m.group(2).lower()
-                            scale = {"hz": 1.0, "": 1.0, "khz": 1e3, "mhz": 1e6, "ghz": 1e9, "thz": 1e12}[unit]
-                            return val * scale
+                            scales = {
+                                "hz": 1.0,
+                                "": 1.0,
+                                "khz": 1e3,
+                                "mhz": 1e6,
+                                "ghz": 1e9,
+                                "thz": 1e12,
+                            }
+                            return val * scales[unit]
                         f0, f1, step = _to_hz(toks[1]), _to_hz(toks[2]), _to_hz(toks[3])
                         if step > 0 and f1 >= f0:
                             points = int(round((f1 - f0) / step)) + 1
@@ -1541,19 +1585,31 @@ try:
             design_name = branch_name
             app = ansys.aedt.core.get_pyaedt_app(proj_name, branch_name)
         api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core, reason=attach_reason)
+        src_cv = f"{proj_name}:{source_design}" if proj_name and source_design else cv
         ctx = {
             "workspace": req.get("workspace"),
             "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
-            "source_cellview": f"{proj_name}:{source_design}" if proj_name and source_design else cv,
+            "source_cellview": src_cv,
             "staged_batch": req.get("staged_batch"),
             "groups": req.get("groups") or [],
             "mode": action,
         }
-        prog_res = execute_python({"language": "python", "source": req["code"]}, api, ctx, max_output_bytes=1048576)
+        prog_res = execute_python(
+            {"language": "python", "source": req["code"]},
+            api,
+            ctx,
+            max_output_bytes=1048576,
+        )
         val_res = None
         val_code = req.get("validate_code")
         if isinstance(val_code, str) and val_code.strip():
-            val_res = execute_python({"language": "python", "source": val_code}, api, ctx, entrypoint="validate", max_output_bytes=1048576)
+            val_res = execute_python(
+                {"language": "python", "source": val_code},
+                api,
+                ctx,
+                entrypoint="validate",
+                max_output_bytes=1048576,
+            )
             if val_res.get("status") != "passed":
                 if action == "live_patch":
                     with contextlib.suppress(Exception):
@@ -1595,9 +1651,8 @@ finally:
             )
             if proc.returncode != 0 or not res_file.is_file():
                 err_tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
-                raise RuntimeError(
-                    f"AEDT {req_payload.get('action', 'inspect')} failed (rc={proc.returncode}): {err_tail}"
-                )
+                action_name = req_payload.get("action", "inspect")
+                raise RuntimeError(f"AEDT {action_name} failed (rc={proc.returncode}): {err_tail}")
             return json.loads(res_file.read_text(encoding="utf-8"))
 
     def _execute_vnext_inspect(
@@ -1611,7 +1666,9 @@ finally:
         cellview: str,
     ) -> dict[str, Any]:
         staged_batch = request.payload.get("staged_batch")
-        groups = list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        groups = (
+            list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        )
         wait_sec = int(request.payload.get("wait_seconds") or 60)
         out = self._aedt_live_subprocess(
             request=request,
@@ -1651,7 +1708,9 @@ finally:
         branch_name: str | None,
     ) -> dict[str, Any]:
         staged_batch = request.payload.get("staged_batch")
-        groups = list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        groups = (
+            list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        )
         wait_sec = int(request.payload.get("wait_seconds") or 60)
         out = self._aedt_live_subprocess(
             request=request,
@@ -1672,7 +1731,10 @@ finally:
         rb_warning = (
             None
             if branch_name
-            else "AEDT Revert invokes odesign.Undo() once (exact for single-step variable/property edits; for multi-step geometry edits use branch_design for atomic rollback)."
+            else (
+                "AEDT Revert invokes odesign.Undo() once (exact for single-step variable edits; "
+                "for multi-step geometry edits use branch_design for atomic rollback)."
+            )
         )
         patches = self._load_vnext_patches()
         patches[patch_id] = {
@@ -1802,10 +1864,7 @@ finally:
                         30,
                         min(
                             86400,
-                            int(
-                                request.payload.get("max_runtime_seconds")
-                                or 3600
-                            ),
+                            int(request.payload.get("max_runtime_seconds") or 3600),
                         ),
                     ),
                     "stall_timeout_seconds": (
@@ -1847,9 +1906,8 @@ finally:
         patches = self._load_vnext_patches()
         record = patches.get(patch_id)
         if not record:
-            raise ValueError(
-                f"AnsysEM patch {patch_id or request.payload.get('job_id')!r} has no recorded live rollback state."
-            )
+            pid_label = patch_id or request.payload.get("job_id")
+            raise ValueError(f"AnsysEM patch {pid_label!r} has no recorded live rollback state.")
         out = self._aedt_live_subprocess(
             request=request,
             req_payload={
@@ -1910,8 +1968,16 @@ finally:
             "metrics": inner_data.get("metrics"),
             "artifacts": (result_envelope.get("result") or {}).get("artifacts", []),
             "evidence_paths": inner_data.get("evidence_paths") or [],
-            **({"output_workspace": inner_data["output_workspace"]} if inner_data.get("output_workspace") else {}),
-            **({"artifact_root": inner_data["artifact_root"]} if inner_data.get("artifact_root") else {}),
+            **(
+                {"output_workspace": inner_data["output_workspace"]}
+                if inner_data.get("output_workspace")
+                else {}
+            ),
+            **(
+                {"artifact_root": inner_data["artifact_root"]}
+                if inner_data.get("artifact_root")
+                else {}
+            ),
             "program_result": inner_data.get("program_result"),
             "validation_result": inner_data.get("validation_result"),
             "rollback_mode": inner_data.get("rollback_mode", "none"),
@@ -1963,10 +2029,10 @@ class DurableAnsysService(DurableService):
         return self._with_default_profile(self._resolve_context(request))
 
     def should_detach(self, request):
-        if (
-            request.operation == "vnext.run"
-            and str((request.payload or {}).get("mode") or "") in {"inspect", "live_patch"}
-        ):
+        if request.operation == "vnext.run" and str((request.payload or {}).get("mode") or "") in {
+            "inspect",
+            "live_patch",
+        }:
             return False
         return not (
             request.operation

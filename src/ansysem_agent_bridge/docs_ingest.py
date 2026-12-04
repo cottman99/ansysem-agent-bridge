@@ -88,7 +88,7 @@ def clean_source(path: Path):
         if ast.get_docstring(tree):
             parts.append(ast.get_docstring(tree))
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 signature = (
                     f"class {node.name}"
                     if isinstance(node, ast.ClassDef)
