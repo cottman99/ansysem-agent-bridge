@@ -2,7 +2,7 @@ from ansysem_agent_bridge import Installation, __version__
 
 
 def test_package_version_and_installation_model() -> None:
-    assert __version__ == "0.5.0a2"
+    assert __version__ == "0.5.0a3"
     inst = Installation(
         instance_id="aedt-2026-1-00000000",
         root="/opt/ansys/v261/aedt",

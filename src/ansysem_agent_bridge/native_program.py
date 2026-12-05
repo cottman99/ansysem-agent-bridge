@@ -255,6 +255,23 @@ def _tail_aedt_solver_progress(
     return out
 
 
+def _validation_failed(val: Any) -> bool:
+    if val is False:
+        return True
+    if isinstance(val, dict):
+        if val.get("ok") is False:
+            return True
+        status = str(val.get("status") or "").strip().lower()
+        if status in {"failed", "error", "invalid"}:
+            return True
+    return False
+
+
+def _require_admission(admission: dict | None) -> None:
+    if isinstance(admission, dict) and admission.get("leases"):
+        assert_admission(admission)
+
+
 def _validate_ansys_plan(value: Any) -> dict[str, Any]:
     plan = validate_native_program(value)
     backend = backend_for(plan["runtime"], plan["mode"])
@@ -272,7 +289,11 @@ def _validate_ansys_plan(value: Any) -> dict[str, Any]:
         and not selectors.get("design")
     ):
         raise ValueError("An exact SDK version and applicable design are required")
-    expected_writes = 0 if plan["effect"] == "observe" else 1 + bool(scope["artifacts"])
+    in_place = plan["effect"] == "mutate" and plan["transaction"]["strategy"] == "in_place"
+    if in_place:
+        expected_writes = 1 if scope["artifacts"] else 0
+    else:
+        expected_writes = 0 if plan["effect"] == "observe" else 1 + bool(scope["artifacts"])
     if len(scope["write_paths"]) != expected_writes:
         raise ValueError("Declared write scope does not match effect and artifacts")
     if plan["mode"] == "live" and plan["transaction"]["strategy"] != "none":
@@ -304,7 +325,7 @@ def execute_native_program(
     stage_root: str | Path | None = None,
 ) -> dict[str, Any]:
     plan = _validate_ansys_plan(value)
-    assert_admission(admission or {})
+    _require_admission(admission)
     if plan["mode"] == "live" and not binding:
         raise ExecutionError(
             "session_unavailable", "Bind a captured AEDT session for live execution"
@@ -314,8 +335,9 @@ def execute_native_program(
     request_path, result_path = run_dir / "request.json", run_dir / "result.json"
     progress_file = run_dir / "progress.json"
     session_pids_file = run_dir / "session_pids.json"
+    in_place = plan["mode"] != "live" and plan["transaction"]["strategy"] == "in_place"
     resolved_stage: Path | None = None
-    if plan["mode"] != "live":
+    if plan["mode"] != "live" and not in_place:
         if stage_root is not None:
             resolved_stage = Path(stage_root).expanduser().resolve()
         else:
@@ -325,6 +347,13 @@ def execute_native_program(
                 stage_parent = agent_home(ensure=True) / "runtime" / "native-stages"
             resolved_stage = stage_parent / (".native-" + uuid.uuid4().hex)
         resolved_stage.mkdir(parents=True, exist_ok=True)
+    tail_dir = (
+        resolved_stage
+        if resolved_stage is not None
+        else (
+            Path(plan["scope"]["read_paths"][0]).expanduser().resolve().parent if in_place else None
+        )
+    )
     request_path.write_text(
         json.dumps(
             {
@@ -348,13 +377,17 @@ def execute_native_program(
         emit_progress(
             {
                 "phase": "starting",
-                "detail": "Starting isolated Ansys worker",
+                "detail": (
+                    "Starting in-place Ansys background worker"
+                    if in_place
+                    else "Starting isolated Ansys worker"
+                ),
                 "elapsed_seconds": 0.0,
             }
         )
 
         def _on_progress(raw: dict[str, Any]) -> None:
-            solver_prog = _tail_aedt_solver_progress(resolved_stage, progress_file)
+            solver_prog = _tail_aedt_solver_progress(tail_dir, progress_file)
             parsed = _parse_ansys_progress(raw.get("stdout_tail", ""), raw.get("stderr_tail", ""))
             merged = dict(parsed)
             if solver_prog is not None:
@@ -429,39 +462,57 @@ def execute_bound_program(
 ) -> dict:
     """Worker-only lifecycle; all modes use the same program and verification engine."""
     plan = _validate_ansys_plan(plan)
-    assert_admission(admission)
+    _require_admission(admission)
     backend = backend_for(plan["runtime"], plan["mode"])
     scope, mode, effect = plan["scope"], plan["mode"], plan["effect"]
     source = Path(scope["read_paths"][0]).expanduser().resolve()
     if not source.exists():
         raise FileNotFoundError(source)
-    source_before = _fingerprint(source, backend.resource_kind)
-    expected = plan["transaction"]["source_fingerprints"].get(scope["read_paths"][0])
-    if expected and expected != source_before:
-        raise ExecutionError("target_changed", "Source fingerprint changed before execution")
     live = mode == "live"
-    output = Path(scope["write_paths"][0]).expanduser().resolve() if effect == "mutate" else None
+    in_place = not live and effect == "mutate" and plan["transaction"]["strategy"] == "in_place"
+    source_fps = plan["transaction"].get("source_fingerprints") or {}
+    skip_fingerprint = not source_fps and (
+        in_place
+        or (
+            plan["transaction"].get("strategy") == "adapter_staging"
+            and plan["transaction"].get("promotion") == "direct"
+        )
+    )
+    source_before: str | None = None
+    if not skip_fingerprint:
+        source_before = _fingerprint(source, backend.resource_kind)
+        expected = source_fps.get(scope["read_paths"][0])
+        if expected and expected != source_before:
+            raise ExecutionError("target_changed", "Source fingerprint changed before execution")
+    output = (
+        Path(scope["write_paths"][0]).expanduser().resolve()
+        if (effect == "mutate" and not in_place)
+        else None
+    )
     if live and output is not None and output != source:
         raise ValueError("Live write scope must identify the selected source project")
-    if not live and output is not None and output == source:
+    if not live and not in_place and output is not None and output == source:
         raise ValueError("Background and offline mutations require a distinct output")
     source_has_aedb = (
         backend.resource_kind == "aedt-project" and source.with_suffix(".aedb").is_dir()
     )
     if (
         not live
+        and not in_place
         and output is not None
         and (output.exists() or (source_has_aedb and output.with_suffix(".aedb").exists()))
     ):
         raise FileExistsError("Output project or database already exists")
-    stage_dir: Path | None = Path(stage_root).expanduser().resolve() if stage_root else None
+    stage_dir: Path | None = (
+        Path(stage_root).expanduser().resolve() if (stage_root and not in_place) else None
+    )
     progress_path = Path(progress_file).expanduser().resolve() if progress_file else None
     session_pids_file = progress_path.parent / "session_pids.json" if progress_path else None
     succeeded = False
     app = None
     path = source
     try:
-        if not live:
+        if not live and not in_place:
             if stage_dir is None:
                 parent = (
                     output.parent
@@ -482,17 +533,30 @@ def execute_bound_program(
                     shutil.copytree(Path(str(source) + "results"), Path(str(path) + "results"))
             else:
                 shutil.copytree(source, path)
-        artifacts = (
-            (stage_dir / "artifacts")
-            if stage_dir
-            else agent_home(ensure=True) / "runtime" / "native-artifacts" / uuid.uuid4().hex
-        )
-        artifacts.mkdir(parents=True, exist_ok=True)
-        final_artifacts = (
-            Path(scope["write_paths"][1]).expanduser().resolve()
-            if (not live and output is not None and scope["artifacts"])
-            else None
-        )
+        if in_place:
+            final_artifacts = (
+                Path(scope["write_paths"][0]).expanduser().resolve()
+                if scope["artifacts"] and scope.get("write_paths")
+                else None
+            )
+            artifacts = (
+                final_artifacts
+                if final_artifacts is not None
+                else agent_home(ensure=True) / "runtime" / "native-artifacts" / uuid.uuid4().hex
+            )
+            artifacts.mkdir(parents=True, exist_ok=True)
+        else:
+            artifacts = (
+                (stage_dir / "artifacts")
+                if stage_dir
+                else agent_home(ensure=True) / "runtime" / "native-artifacts" / uuid.uuid4().hex
+            )
+            artifacts.mkdir(parents=True, exist_ok=True)
+            final_artifacts = (
+                Path(scope["write_paths"][1]).expanduser().resolve()
+                if (not live and output is not None and scope["artifacts"])
+                else None
+            )
         context = {
             **scope["selectors"],
             "project": str(path),
@@ -510,21 +574,27 @@ def execute_bound_program(
             with suppress(Exception):
                 pid = int(app.odesktop.GetProcessID()) if hasattr(app, "odesktop") else None
                 _record_session_pid(session_pids_file, pid, path)
-        assert_admission(admission)
+        _require_admission(admission)
         result = execute_python(
             plan["program"], app, context, max_output_bytes=plan["limits"]["max_output_bytes"]
         )
         verification = None
+        did_fresh_reopen = False
         if effect == "mutate" and not live:
             backend.save(app)
-            backend.close(app, mode=mode)
-            app = None
-            app = backend.open(path, scope["selectors"], mode=mode)
-            helpers._api = app
-            if session_pids_file is not None:
-                with suppress(Exception):
-                    pid = int(app.odesktop.GetProcessID()) if hasattr(app, "odesktop") else None
-                    _record_session_pid(session_pids_file, pid, path)
+            if (
+                plan["transaction"].get("fresh_reopen")
+                and plan["validation"]["program"] is not None
+            ):
+                backend.close(app, mode=mode)
+                app = None
+                app = backend.open(path, scope["selectors"], mode=mode)
+                helpers._api = app
+                did_fresh_reopen = True
+                if session_pids_file is not None:
+                    with suppress(Exception):
+                        pid = int(app.odesktop.GetProcessID()) if hasattr(app, "odesktop") else None
+                        _record_session_pid(session_pids_file, pid, path)
         if plan["validation"]["program"] is not None:
             verification = execute_python(
                 plan["validation"]["program"],
@@ -533,7 +603,7 @@ def execute_bound_program(
                 entrypoint="validate",
                 max_output_bytes=plan["limits"]["max_output_bytes"],
             )
-            if verification.get("status") != "passed":
+            if _validation_failed(verification):
                 raise ExecutionError(
                     "validation_failed",
                     "Independent native validation failed",
@@ -544,7 +614,7 @@ def execute_bound_program(
         app = None
 
         replacements: list[tuple[str, str]] = []
-        if not live and output is not None:
+        if not live and not in_place and output is not None:
             replacements.append((str(path), str(output)))
             if final_artifacts is not None:
                 replacements.append((str(artifacts), str(final_artifacts)))
@@ -595,12 +665,18 @@ def execute_bound_program(
                     f"Required artifact missing: {relative}",
                     phase="validation",
                 )
-        if not live and _fingerprint(source, backend.resource_kind) != source_before:
+        if (
+            not live
+            and not in_place
+            and source_before is not None
+            and _fingerprint(source, backend.resource_kind) != source_before
+        ):
             raise ExecutionError("target_changed", "Original source changed during execution")
         output_fingerprint = None
-        if not live and output is not None:
-            assert_admission(admission)
-            output_fingerprint = _fingerprint(path, backend.resource_kind)
+        if not live and not in_place and output is not None:
+            _require_admission(admission)
+            if source_before is not None:
+                output_fingerprint = _fingerprint(path, backend.resource_kind)
             extra = []
             if Path(str(path) + "results").exists():
                 extra.append((Path(str(path) + "results"), Path(str(output) + "results")))
@@ -619,13 +695,18 @@ def execute_bound_program(
             "effect": effect,
             "execution": "completed",
             "validation": "passed" if verification else "not_requested",
-            "source_preserved": not live,
+            "source_preserved": not live and not in_place,
+            "in_place": in_place,
             "source_fingerprint": source_before,
             "output_fingerprint": output_fingerprint,
             "program_result": result,
             "validation_result": verification,
-            "fresh_reopen": effect == "mutate" and not live,
-            "output_project": (output.name if redact_paths else str(output)) if output else None,
+            "fresh_reopen": did_fresh_reopen,
+            "output_project": (
+                (output.name if redact_paths else str(output))
+                if output
+                else ((source.name if redact_paths else str(source)) if in_place else None)
+            ),
             "artifact_root": (
                 (final_artifacts.name if redact_paths else str(final_artifacts))
                 if final_artifacts
