@@ -35,15 +35,26 @@ flowchart LR
 
 - **IronPython 优先极速 `Copy for AI`（约 15–50 ms）**：点击时零 `ansys.aedt.core` 冷导入、零 `.aedb` 全量哈希（仅 stat `mtime`/`size` 修订校验）、零模态弹窗；右键 Project Manager 树 `/Item` 节点时直接捕获 `branch_items` 子项列表 JSON。
 - **单一 Automation 按钮 + 受保护右键菜单**：增量克隆 HFSS / HFSS 3D Layout `RightClickMenu.xml`，内置 AEDT **100 条自定义菜单上限守卫**，升级时自动剪除旧弹窗后台与多余旧按钮。
-- **全客户端原生渐进增强**：默认复制原生胶囊友好链接 `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)`（可通过 `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at` 切换），在 **Codex Desktop App & Codex VS Code**（零客户端插件，`openai/mentions`）与 **DeepSeek Harness** 中均支持粘贴直接变原生胶囊与 `@` 实时检索，同时通过标准 **MCP Resources**（`eda://c/{id}`、`eda://live/{connection}`）与 `list_changed` 实时推送驱动 **Claude Code CLI**、**Gemini CLI**、**OpenCode CLI** 与 **VS Code Chat**。
+- **全客户端实测体验清晰分工**：默认复制 `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)`（可通过 `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at` 切换）。在 **Codex Desktop App & Codex VS Code** 中通过两步 **`@` → `EDA Bridge Runtime`** 零插件插入可点击原生 `resourceMention` 卡片（`openai/mentions`；纯文本 `Ctrl+V` 粘贴由 `eda.context` 自动解析）；在 **DeepSeek Harness** 中一步 **`@`** 与 **`Ctrl+V` 粘贴**均直接变蓝色行内胶囊；在 **Claude Code CLI**、**Gemini CLI**、**OpenCode CLI** 与 **VS Code Chat** 中通过标准 **MCP Resources**（`eda://c/{id}`、`eda://live/{connection}`）与 `list_changed` 实时推送驱动。
 
 ---
 
 ## 实景效果 Showcase（`v0.5.0a3`）
 
-### 原生 `@` 选择器与原生 AEDT 实拍成果
+### Codex 与 DeepSeek Harness（`@` 与粘贴对照）及 `/ui` 管理网页
 
-![DeepSeek Harness @ 选择器置顶展示最近远程 SSH HFSS 与本地 ADS 捕获记录](docs/assets/readme/v05-dsh-at-picker.png)
+| Codex Desktop App — 两步 `@`（`@` → `EDA Bridge Runtime`） | DeepSeek Harness（`DSH`）— 一步 `@` + 粘贴即变胶囊 |
+| :---: | :---: |
+| ![Codex Desktop App 两步 @ 选择器展示红色 EDA Bridge Runtime 范围徽章、近期 HFSS/ADS 捕获与在线会话](docs/assets/readme/v05-codex-at-picker.png) | ![DeepSeek Harness @ 选择器置顶展示最近远程 SSH HFSS 与本地 ADS 捕获记录、在线会话与绿色 EDA 控制台按钮](docs/assets/readme/v05-dsh-at-picker.png) |
+| *输入 `@` 先选 `EDA Bridge Runtime` 即可插入可点击 `resourceMention` 卡片（纯文本 `Ctrl+V` 粘贴仍由 `eda.context` 准确解析）。* | *直接输入 `@` 弹出顶部 `EDA` 分组，或 `Ctrl+V` 粘贴 `mcp-resource://` / `eda://` 链接立即折叠为顶部主图中的蓝色行内胶囊。* |
+
+<p align="center">
+  <img src="docs/assets/readme/v05-runtime-console.png" alt="EDA Bridge Runtime /ui 管理网页展示 Connections 连接管理、Active Jobs & Patches 活跃任务与 Recent Copies 最近复制" width="760">
+</p>
+
+> **链接与 `/ui` 速读：** `[HFSS 3D@lab-gpu · PatchAnt · Port1](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F9b4e10)` 表示 `<工具>@<主机> · <设计> · <选区>` 与规范快照 `eda://c/<id>`（`eda://live/<conn>` 则无需先点 `Copy for AI`，直接绑定当前在线 AEDT 会话）。运行 `eda-runtime serve` 打开 `/ui`（或点 DSH 绿色 **`● EDA`** 按钮）即可管理 **`CONNECTIONS`**（`COPY LIVE` / `TEST`）、实时跟踪 **`ACTIVE JOBS & PATCHES`** 求解进度（`CANCEL` / `ROLLBACK`）并一键复制远端 **`RECENT COPIES`**。完整 10 客户端实测矩阵与详细解读见 [EDA Bridge Runtime 中文文档](https://github.com/cottman99/eda-bridge-runtime/blob/main/README.zh-CN.md#实景效果与卡片--链接--ui-解读指南v050a3)。
+
+### 原生 AEDT 实拍成果
 
 | 构建并重新打开的原生 AEDT 叠层模型窗口 | 留在工程内的原生 S 参数报告 |
 | :---: | :---: |
