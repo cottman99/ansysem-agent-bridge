@@ -1,12 +1,7 @@
 """Public package surface for AnsysEM Agent Bridge."""
 
-from .models import CapabilityDescriptor, CapabilityState, Installation, TargetIdentity
+from .models import Installation
 
-__all__ = [
-    "CapabilityDescriptor",
-    "CapabilityState",
-    "Installation",
-    "TargetIdentity",
-]
+__all__ = ["Installation"]
 
-__version__ = "0.4.0a1"
+__version__ = "0.5.0a1"

@@ -1,32 +1,30 @@
-# Point-and-Ask & Ansys Context Guide
+# Ansys Electronics Desktop Context Guide (`v0.5.0a1`)
 
-## Recommended: Point-and-Ask Selection Popover (`0.4.0a1`)
+## Single-Action `Copy for AI` Workflow
 
-1. Select geometry, ports, setups, or boundaries inside **HFSS** or **HFSS 3D Layout** and launch the selection popover (hotkey or **Stage Selection for Agent**).
-2. Type a short instruction and choose one keystroke:
-   - **`Enter`**: Copies a single compact handle (`[@eda:S2 ...]`) to your clipboard.
-   - **`+ 暂存 / Stage`**: Adds the selection quietly to the persistent queue (mix across AEDT and ADS).
-   - **`Ctrl+Enter`**: Copies the entire staged batch together.
-3. Paste `[@eda:Sn ...]` straight into **Codex**, **Antigravity**, **Claude Code**, **Cursor**, **Pi**, or **DeepSeek Harness**.
+1. Select objects in the 3D Modeler / Layout canvas, or right-click a project, design, or Project Manager tree branch inside Ansys Electronics Desktop (HFSS / HFSS 3D Layout).
+2. Click **`Copy for AI`** (right-click context menu or the single Automation-tab button).
+   - Runs IronPython-first in **~15–50 ms** with zero cold `ansys.aedt.core` import, stat-only revision binding, and zero popups/modals.
+   - Atomically writes a full `eda.context-ref/v1` JSON record (including exact `session {pid, port, display}`, `eda_version`, `hostname`, and `branch_items[]` for tree `/Item` clicks) to `~/.ansysem-agent/contexts/<id>.json`.
+   - Copies one short, human-readable Markdown link to your clipboard:
 
-![Ansys AEDT 2026 R1 HFSS 3D Layout with Point-and-Ask popover](assets/readme/showcase-aedt-popover.png)
+```markdown
+[HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10)
+```
 
----
+3. Paste one or more links — even mixing remote SSH HFSS with local Keysight ADS — directly into your AI agent chat box:
 
-## Legacy Copy Mode (`EDA_CONTEXT:v2:`, Backward Compatible)
+![Mixing local ADS and remote HFSS as native inline capsules in DeepSeek Harness](assets/readme/v05-dsh-inline-chips.png)
 
-In HFSS and HFSS 3D Layout, right-click the tree and choose **Copy Agent Context...** to select multiple items (clicking rows, **Select all**, **Clear**, then **Copy**):
+4. Or type **`@`** in DeepSeek Harness / Claude Code (or **`#`** in VS Code Copilot) to pick directly from recent captures via MCP Resources (`eda://c/<id>`):
 
-![Project-tree multi-selection](images/context-tree-multiselect.png)
+![Native @ autocomplete picking recent EDA captures](assets/readme/v05-dsh-at-picker.png)
 
-To share canvas objects, select them and click **Copy Agent Context** on the **Automation** tab:
+## Add-in Maintenance
 
-![Canvas selection](images/context-canvas.png)
+```bash
+ansysem-agent context-addin install --personal-lib /path/to/PersonalLib
+ansysem-agent context-addin status
+```
 
-Paste the complete copied `EDA_CONTEXT:v2:` text into your Agent input and add your request:
-
-![Agent input illustration](images/context-agent-input.png)
-
-Legacy illustrated PDFs: [Linux-Ansys-Guide.pdf](https://github.com/cottman99/ansysem-agent-bridge/releases/download/v0.4.0a1/Linux-Ansys-Guide.pdf) · [EDA-Context-Guide.pdf](https://github.com/cottman99/ansysem-agent-bridge/releases/download/v0.4.0a1/EDA-Context-Guide.pdf).
-
-Verified in Linux AEDT 2026 R1: both selected Setup paths were copied and independently read back through MCP.
+Upgrading over v0.4/v0.3 automatically prunes legacy popover files (`popover_daemon.py`, `grpc_selection_helper.py`) and old extra Automation-tab buttons while preserving the 100-entry `RightClickMenu.xml` safety guard.

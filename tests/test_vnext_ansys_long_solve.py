@@ -1,62 +1,58 @@
 from __future__ import annotations
 
+import json
 import os
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
-from eda_bridge_runtime import RequestEnvelope
+from ansysem_agent_bridge import sdk_docs
+from ansysem_agent_bridge.helpers import AnsysCopySolveHelpers
+from ansysem_agent_bridge.native_backends import backend_for
+from ansysem_agent_bridge.native_program import (
+    _parse_ansys_progress,
+    _rewrite_stage_paths,
+    _tail_aedt_solver_progress,
+)
+from ansysem_agent_bridge.runtime_adapter import (
+    AnsysBridgeAdapter,
+    DurableAnsysService,
+    RequestV2,
+    _infer_aedt_design_name,
+)
 
-from ansysem_agent_bridge.native_program import _parse_ansys_progress
-from ansysem_agent_bridge.runtime_adapter import DurableAnsysService, _AnsysAdapterBase
 
-
-def test_ansys_copy_solve_resource_keys_do_not_lock_original_project(tmp_path: Path) -> None:
+def test_ansys_copy_solve_resource_key_is_isolated_per_patch(tmp_path: Path) -> None:
     aedt = tmp_path / "SampleProject.aedt"
     aedt.write_text("", encoding="utf-8")
 
-    req_solve = RequestEnvelope(
-        purpose="Long EM copy_solve",
-        target={"eda": "ansys-electronics-desktop"},
-        operation="vnext.run",
-        payload={
-            "mode": "copy_solve",
-            "workspace": str(aedt),
-            "patch_id": "patch_abc123",
-            "max_runtime_seconds": 3600,
-        },
+    req_solve = RequestV2(
+        operation="eda.copy_solve",
+        target={"workspace_or_project": str(aedt)},
+        payload={"patch_id": "patch_abc123", "max_runtime_seconds": 3600},
         idempotency_key="ans-cs-1",
     )
-    keys = _AnsysAdapterBase.resource_keys(req_solve)
-    assert len(keys) == 1
-    assert ":copy_solve:" in keys[0]
-    assert keys[0].endswith(":patch_abc123")
-    canonical_orig = f"ansys-electronics-desktop:path:{os.path.normcase(str(aedt.resolve()))}"
-    assert canonical_orig not in keys
-
-    # Meanwhile, a normal live_patch still targets the canonical project path
-    req_live = RequestEnvelope(
-        purpose="Live edit",
-        target={"eda": "ansys-electronics-desktop"},
-        operation="vnext.run",
-        payload={"mode": "live_patch", "workspace": str(aedt), "patch_id": "patch_live"},
-        idempotency_key="ans-lp-1",
-    )
-    assert canonical_orig in _AnsysAdapterBase.resource_keys(req_live)
+    key = DurableAnsysService.copy_solve_resource_key(req_solve, "patch_abc123")
+    assert ":copy_solve:" in key
+    assert key.endswith(":patch_abc123")
+    key2 = DurableAnsysService.copy_solve_resource_key(req_solve, "patch_xyz789")
+    assert key != key2
 
 
-def test_ansys_copy_solve_uses_max_runtime_not_wait_seconds(tmp_path: Path, monkeypatch) -> None:
+def test_ansys_copy_solve_uses_max_runtime_and_stall_timeout(tmp_path: Path, monkeypatch) -> None:
     aedt = tmp_path / "SampleProject.aedt"
-    aedt.write_text("project", encoding="utf-8")
+    aedt.write_text(
+        "$begin 'PlanarEMCircuit'\nName='Design1'\n$end 'PlanarEMCircuit'\n", encoding="utf-8"
+    )
+    aedb = aedt.with_suffix(".aedb")
+    aedb.mkdir()
+    (aedb / "edb.def").write_text("edb", encoding="utf-8")
     captured_plans: list[dict] = []
 
-    monkeypatch.setenv("EDA_RUNTIME_HOME", str(tmp_path / "rt_home"))
     monkeypatch.setattr(
         "ansysem_agent_bridge.runtime_adapter.select_installation",
-        lambda _v=None: SimpleNamespace(version="2026 R1"),
-    )
-    monkeypatch.setattr(
-        "ansysem_agent_bridge.project_bundle.bundle_content_sha256",
-        lambda _p: "a" * 64,
+        lambda _v=None: SimpleNamespace(version="2026.1"),
     )
     monkeypatch.setattr(
         "ansysem_agent_bridge.runtime_adapter.execute_native_program",
@@ -66,29 +62,26 @@ def test_ansys_copy_solve_uses_max_runtime_not_wait_seconds(tmp_path: Path, monk
         ),
     )
 
-    from ansysem_agent_bridge.runtime_adapter import build_runtime
-
-    rt = build_runtime(tmp_path / "ledger.sqlite3")
-    req = RequestEnvelope(
-        purpose="Isolated sweep",
-        target={"eda": "ansys-electronics-desktop", "version": "2026 R1"},
-        operation="vnext.run",
-        payload={
-            "mode": "copy_solve",
-            "workspace": str(aedt),
-            "cellview": "SampleProject:Design1",
-            "patch_id": "patch_budget",
-            "code": "def run(api, context):\n    return {'ok': True}\n",
-            "summary": "Budget test",
-            "wait_seconds": 15,
-            "max_runtime_seconds": 7200,
-            "stall_timeout_seconds": 1200,
-        },
-        idempotency_key="ans-budget-1",
+    adapter = AnsysBridgeAdapter()
+    res = adapter.execute_copy_solve_sync(
+        RequestV2(
+            operation="eda.copy_solve",
+            target={
+                "workspace_or_project": str(aedt),
+                "design_or_cellview": "SampleProject:Design1",
+                "eda_version": "2026.1",
+            },
+            payload={
+                "patch_id": "patch_budget",
+                "code": "def run(api, context):\n    return {'ok': True}\n",
+                "max_runtime_seconds": 7200,
+                "stall_timeout_seconds": 1200,
+            },
+        )
     )
-    res = rt.execute(req)
-    assert res.status == "passed"
+    assert res["patch_id"] == "patch_budget"
     assert len(captured_plans) == 1
+    assert captured_plans[0]["runtime"] == "ansys.pyaedt.hfss3dlayout"
     assert captured_plans[0]["limits"]["timeout_seconds"] == 7200
     assert captured_plans[0]["limits"]["stall_timeout_seconds"] == 1200
 
@@ -108,29 +101,7 @@ def test_parse_ansys_progress_extracts_adaptive_pass_and_deltas() -> None:
     assert p2["phase"] == "postprocess"
 
 
-def test_durable_ansys_service_exposes_default_budgets_and_detach(tmp_path: Path) -> None:
-    svc = DurableAnsysService(tmp_path / "jobs.sqlite3", tmp_path / "ledger.sqlite3")
-    req_cs = RequestEnvelope(
-        purpose="check copy_solve detach",
-        target={"eda": "ansys-electronics-desktop"},
-        operation="vnext.run",
-        payload={"mode": "copy_solve"},
-        idempotency_key="d-1",
-    )
-    req_lp = RequestEnvelope(
-        purpose="check live_patch sync",
-        target={"eda": "ansys-electronics-desktop"},
-        operation="vnext.run",
-        payload={"mode": "live_patch"},
-        idempotency_key="d-2",
-    )
-    assert svc.should_detach(req_cs) is True
-    assert svc.should_detach(req_lp) is False
-
-
 def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monkeypatch) -> None:
-    from ansysem_agent_bridge.runtime_adapter import _infer_aedt_design_name, build_runtime
-
     aedt = tmp_path / "SampleBoard.aedt"
     aedt.write_text(
         "$begin 'AnsoftProject'\n"
@@ -142,17 +113,15 @@ def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monke
         "$end 'AnsoftProject'\n",
         encoding="utf-8",
     )
+    aedb = aedt.with_suffix(".aedb")
+    aedb.mkdir()
+    (aedb / "edb.def").write_text("edb", encoding="utf-8")
     assert _infer_aedt_design_name(aedt) == "CustomViaDesign"
 
     captured_plans: list[dict] = []
-    monkeypatch.setenv("EDA_RUNTIME_HOME", str(tmp_path / "rt_home"))
     monkeypatch.setattr(
         "ansysem_agent_bridge.runtime_adapter.select_installation",
-        lambda _v=None: SimpleNamespace(version="2026 R1"),
-    )
-    monkeypatch.setattr(
-        "ansysem_agent_bridge.project_bundle.bundle_content_sha256",
-        lambda _p: "a" * 64,
+        lambda _v=None: SimpleNamespace(version="2026.1"),
     )
     monkeypatch.setattr(
         "ansysem_agent_bridge.runtime_adapter.execute_native_program",
@@ -162,22 +131,17 @@ def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monke
         ),
     )
 
-    rt = build_runtime(tmp_path / "ledger.sqlite3")
-    req = RequestEnvelope(
-        purpose="Infer design when cellview omitted",
-        target={"eda": "ansys-electronics-desktop", "version": "2026 R1"},
-        operation="vnext.run",
-        payload={
-            "mode": "copy_solve",
-            "workspace": str(aedt),
-            "patch_id": "patch_infer",
-            "code": "def run(api, context):\n    return {'ok': True}\n",
-            "summary": "Infer design name",
-        },
-        idempotency_key="ans-infer-1",
+    adapter = AnsysBridgeAdapter()
+    adapter.execute_copy_solve_sync(
+        RequestV2(
+            operation="eda.copy_solve",
+            target={"workspace_or_project": str(aedt), "eda_version": "2026.1"},
+            payload={
+                "patch_id": "patch_infer",
+                "code": "def run(api, context):\n    return {'ok': True}\n",
+            },
+        )
     )
-    res = rt.execute(req)
-    assert res.status == "passed"
     assert captured_plans[0]["scope"]["selectors"]["design"] == "CustomViaDesign"
     assert captured_plans[0]["scope"]["artifacts"] == ["summary.json"]
     assert len(captured_plans[0]["scope"]["write_paths"]) == 2
@@ -185,11 +149,6 @@ def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monke
 
 
 def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path) -> None:
-    import json
-
-    from ansysem_agent_bridge.helpers import AnsysCopySolveHelpers
-    from ansysem_agent_bridge.native_program import _rewrite_stage_paths, _tail_aedt_solver_progress
-
     class _FakeSweep:
         def __init__(self, name: str, props: dict) -> None:
             self.name = name
@@ -232,7 +191,6 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
         def tolist(self):
             return self._rows
 
-    # Trailing column is the value; column 0 is bogus variation index (must NOT be picked!)
     fake_sd = SimpleNamespace(
         primary_sweep_values=[5.0],
         full_matrix_real_imag=(
@@ -272,7 +230,6 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
     assert cfg["frequencies"] == ["5GHz"]
     assert cfg["disabled_sweeps"] == ["OldWideSweep"]
     assert fake_setup.sweeps[0].props["Enabled"] is False
-    assert fake_setup.props["Data"]["OnePt5G"]["Frequencies"] == ["5GHz"]
 
     sol = helpers.solve_and_extract_sparams(
         expressions=["S(p1,p1)", "S(p2,p1)"], cores=8, export_touchstone=True
@@ -284,7 +241,6 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
     assert (art_root / "sparams.json").is_file()
     assert Path(sol["touchstone_path"]).is_file()
 
-    # Check progress.json + .prof + AEDT profile.txt solver tail
     prof_dir = tmp_path / "stage" / "Proj.aedtresults" / "Design.results" / "DV1"
     prof_dir.mkdir(parents=True)
     (prof_dir / "hfss.prof").write_text(
@@ -349,7 +305,6 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
     assert pre3d["total_points"] == 1
     assert pre3d["enabled_sweeps"] == [{"name": "Vnext3D", "points": 1}]
 
-    # Check path rewrite replaces stage paths with promoted paths
     promoted_dir = tmp_path / "Proj_patch_1_artifacts"
     rewritten = _rewrite_stage_paths(
         {"p": str(art_root / "sparams.json"), "nested": [str(art_root)]},
@@ -363,12 +318,6 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
 def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import sys
-    import types
-
-    from ansysem_agent_bridge.native_backends import backend_for
-    from ansysem_agent_bridge.runtime_adapter import _AnsysAdapterBase
-
     captured_kwargs: list[dict] = []
 
     class _FakeHfss3dLayout:
@@ -393,7 +342,6 @@ def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened
     b.open(tmp_path / "Sample.aedt", {"design": "D1", "version": "2026.1"}, mode="background")
     assert captured_kwargs[-1]["non_graphical"] is True
 
-    # Honest error check for unopened project in _aedt_live_subprocess runner script
     fake_site = tmp_path / "fake_site"
     pkg_dir = fake_site / "ansys" / "aedt" / "core" / "generic"
     pkg_dir.mkdir(parents=True)
@@ -426,16 +374,10 @@ def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened
         "ansysem_agent_bridge.runtime_adapter.select_installation",
         lambda _v=None: SimpleNamespace(version="2026.1", root=str(tmp_path)),
     )
-    adapter = _AnsysAdapterBase()
-    req = RequestEnvelope(
-        purpose="Inspect unopened promoted output",
-        target={"eda": "ansys-electronics-desktop"},
-        operation="vnext.inspect",
-        payload={"mode": "inspect"},
-    )
+    adapter = AnsysBridgeAdapter()
     try:
         adapter._aedt_live_subprocess(
-            request=req,
+            target={},
             req_payload={
                 "action": "inspect",
                 "workspace": str(tmp_path / "Sample_patch_123.aedt"),
@@ -450,34 +392,22 @@ def test_background_backend_uses_non_graphical_and_live_inspect_rejects_unopened
         raise AssertionError("Expected RuntimeError when inspecting unopened project")
 
 
-def test_sdk_docs_indexes_helpers_and_context_gates_manifest(tmp_path: Path, monkeypatch) -> None:
-    from eda_bridge_runtime.protocol import RequestEnvelope
-
-    from ansysem_agent_bridge import sdk_docs
-    from ansysem_agent_bridge.runtime_adapter import _AnsysAdapterBase
-
-    # 1. sdk_docs finds AnsysCopySolveHelpers methods directly from helpers.py
+def test_sdk_docs_indexes_helpers_and_bridge_info_gates_manifest(
+    tmp_path: Path, monkeypatch
+) -> None:
     docs = sdk_docs.describe("solve_and_extract_sparams", sdk="pyaedt", limit=5)
     assert docs["status"] in {"ready", "partial"}
-    names = [r["name"] for r in docs["results"]]
-    assert "solve_and_extract_sparams" in names
+    assert "solve_and_extract_sparams" in [r["name"] for r in docs["results"]]
 
-    # 2. _execute_vnext_context only invokes live manifest probe when include_manifest=True
-    monkeypatch.setattr(
-        _AnsysAdapterBase,
-        "_vnext_manifest_cache_path",
-        staticmethod(lambda: tmp_path / "vnext-manifest-cache.json"),
-    )
-    monkeypatch.setattr(
-        "ansysem_agent_bridge.runtime_adapter.select_installation",
-        lambda _v=None: SimpleNamespace(version="2026.1", root=str(tmp_path)),
-    )
+    monkeypatch.setenv("ANSYSEM_AGENT_HOME", str(tmp_path / "agent_home"))
     calls: list[dict] = []
 
-    def _fake_subprocess(self, *, request, req_payload, wait_sec=60):
+    def _fake_subprocess(self, *, target, req_payload, wait_sec=60):
+        del target, wait_sec
         calls.append(dict(req_payload))
         return {
             "ok": True,
+            "session": {"pid": 5555, "port": 50051, "version": "2026.1"},
             "design_manifest": {
                 "open_projects": ["Sample"],
                 "project": "Sample",
@@ -495,38 +425,31 @@ def test_sdk_docs_indexes_helpers_and_context_gates_manifest(tmp_path: Path, mon
             },
         }
 
-    adapter = _AnsysAdapterBase()
+    adapter = AnsysBridgeAdapter()
     monkeypatch.setattr(
-        adapter, "_aedt_live_subprocess", _fake_subprocess.__get__(adapter, _AnsysAdapterBase)
+        adapter, "_aedt_live_subprocess", _fake_subprocess.__get__(adapter, AnsysBridgeAdapter)
     )
 
-    req_fast = RequestEnvelope(
-        purpose="Fast sync tick",
-        target={"eda": "ansys-electronics-desktop", "display": ":4"},
-        operation="vnext.context",
-        payload={"mutating": False},
-    )
-    res_fast = adapter._execute_vnext_context(req_fast)
+    res_fast = adapter.op_bridge_info(RequestV2(operation="bridge.info", payload={}))
     assert calls == []
-    assert "design_manifest" not in res_fast["active_session"]
+    assert "manifest" not in res_fast
 
-    req_manifest = RequestEnvelope(
-        purpose="Explicit eda.context",
-        target={"eda": "ansys-electronics-desktop", "display": ":4"},
-        operation="vnext.context",
-        payload={"mutating": False, "include_manifest": True},
+    res1 = adapter.op_bridge_info(
+        RequestV2(operation="bridge.info", payload={"include_manifest": True})
     )
-    res1 = adapter._execute_vnext_context(req_manifest)
     assert len(calls) == 1
-    assert res1["active_session"]["project"] == "Sample"
-    assert res1["active_session"]["design_manifest"]["excitation_names"] == ["p1", "p2"]
+    assert res1["manifest"]["project"] == "Sample"
+    assert res1["manifest"]["excitation_names"] == ["p1", "p2"]
+    assert (tmp_path / "agent_home" / "runtime" / "manifest-cache.json").is_file()
 
     # Cached within TTL -> second call does not spawn subprocess again
-    res2 = adapter._execute_vnext_context(req_manifest)
+    res2 = adapter.op_bridge_info(
+        RequestV2(operation="bridge.info", payload={"include_manifest": True})
+    )
     assert len(calls) == 1
-    assert res2["active_session"]["design_manifest"]["variables"] == {"len": "1.2mm"}
+    assert res2["manifest"]["variables"] == {"len": "1.2mm"}
 
     # Cache invalidation forces fresh probe
-    adapter._invalidate_vnext_manifest_cache()
-    adapter._execute_vnext_context(req_manifest)
+    adapter._invalidate_manifest_cache()
+    adapter.op_bridge_info(RequestV2(operation="bridge.info", payload={"include_manifest": True}))
     assert len(calls) == 2

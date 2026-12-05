@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from eda_bridge_runtime import RequestEnvelope
-from eda_bridge_runtime.transport import PersistentStdioTransport
 
 from ansysem_agent_bridge.config import remove_profile, upsert_profile
 from ansysem_agent_bridge.profiles import (
@@ -107,7 +106,7 @@ def test_profile_config_is_backward_compatible(tmp_path: Path, monkeypatch) -> N
         get_profile()
 
 
-def test_profile_launch_preserves_runtime_stdio(tmp_path: Path, monkeypatch) -> None:
+def test_profile_launch_preserves_runtime_stdio_v2(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("ANSYSEM_AGENT_HOME", str(tmp_path / "agent-home"))
     monkeypatch.setenv("EDA_RUNTIME_HOME", str(tmp_path / "runtime-home"))
     monkeypatch.delenv("ANSYSEM_ACTIVE_PROFILE", raising=False)
@@ -121,8 +120,24 @@ def test_profile_launch_preserves_runtime_stdio(tmp_path: Path, monkeypatch) -> 
             "python_paths": [],
         }
     )
-    # The real launcher must retain the pipes through its controlled relaunch.
-    transport = PersistentStdioTransport(
+    frames = (
+        json.dumps({"protocol": "eda-runtime.handshake/v2", "version": 2})
+        + "\n"
+        + json.dumps(
+            {
+                "protocol": "eda-runtime.request/v2",
+                "request_id": "req_prof_1",
+                "operation": "bridge.info",
+                "target": {},
+                "payload": {},
+                "timeout_seconds": 15,
+                "idempotency_key": None,
+                "created_at": "2026-12-05T08:00:00Z",
+            }
+        )
+        + "\n"
+    )
+    proc = subprocess.run(
         [
             sys.executable,
             "-m",
@@ -132,21 +147,19 @@ def test_profile_launch_preserves_runtime_stdio(tmp_path: Path, monkeypatch) -> 
             "runtime",
             "serve",
         ],
-        timeout_seconds=15,
+        input=frames,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
     )
-    try:
-        response = transport.request(
-            RequestEnvelope(
-                purpose="Verify profile launch preserves the Runtime handshake and response",
-                target={"eda": "ansys-electronics-desktop"},
-                operation="runtime.capabilities",
-                payload={"mutating": False},
-            )
-        )
-        assert response.status == "passed"
-        assert response.result["data"]["capabilities"]["origin_id"]
-    finally:
-        transport.close()
+    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert lines[0]["protocol"] == "eda-runtime.handshake/v2"
+    assert lines[0]["bridge"] == "ansysem"
+    assert lines[0]["bridge_version"] == "0.5.0a1"
+    assert lines[1]["protocol"] == "eda-runtime.response/v2"
+    assert lines[1]["ok"] is True
+    assert lines[1]["data"]["bridge"] == "ansysem"
 
 
 def test_remove_profile_and_assignment_validation(tmp_path: Path, monkeypatch) -> None:

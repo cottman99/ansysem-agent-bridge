@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/cottman99/ansysem-agent-bridge/schemas/eda-context-ref-v1.schema.json",
+  "title": "Unified EDA Context Reference v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "uri",
+    "label",
+    "markdown",
+    "eda",
+    "eda_version",
+    "hostname",
+    "captured_at",
+    "scope",
+    "workspace_or_project",
+    "design_or_cellview",
+    "editor",
+    "session",
+    "selection",
+    "branch_items",
+    "bbox_uu",
+    "revision"
+  ],
+  "properties": {
+    "schema": { "const": "eda.context-ref/v1" },
+    "id": { "type": "string", "pattern": "^[a-z0-9]{6,16}$" },
+    "uri": { "type": "string", "pattern": "^eda://c/[a-z0-9]{6,16}$" },
+    "label": { "type": "string", "minLength": 1 },
+    "markdown": { "type": "string", "pattern": "^\\[[^\\]\\n]+\\]\\(eda://c/[a-z0-9]{6,16}\\)$" },
+    "eda": { "type": "string", "minLength": 1 },
+    "eda_version": { "type": "string" },
+    "hostname": { "type": "string", "minLength": 1 },
+    "captured_at": { "type": "string", "format": "date-time" },
+    "scope": { "enum": ["selection", "design", "workspace", "project", "branch", "dds"] },
+    "workspace_or_project": { "type": "string" },
+    "design_or_cellview": { "type": "string" },
+    "editor": { "type": ["string", "null"] },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pid", "port", "display", "session_id"],
+      "properties": {
+        "pid": { "type": ["integer", "null"] },
+        "port": { "type": ["integer", "null"] },
+        "display": { "type": ["string", "null"] },
+        "session_id": { "type": ["string", "null"] }
+      }
+    },
+    "selection": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string" },
+          "component": { "type": "string" },
+          "hierarchy": { "type": "string" }
+        }
+      }
+    },
+    "branch_items": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "bbox_uu": { "type": ["array", "object", "null"] },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "value", "stat_mtime_ns"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "value": { "type": "string" },
+        "stat_mtime_ns": { "type": ["integer", "null"] }
+      }
+    }
+  }
+}

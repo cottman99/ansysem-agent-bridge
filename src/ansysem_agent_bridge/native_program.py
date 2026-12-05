@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Sequence
 from contextlib import suppress
@@ -23,6 +27,7 @@ from eda_bridge_runtime.python_execution import execute_python
 from eda_bridge_runtime.retention import retain_stage
 
 from .config import agent_home
+from .docs_ingest import _pid_is_alive
 from .helpers import AnsysCopySolveHelpers
 from .native_backends import backend_for
 from .project_bundle import bundle_content_sha256, commit_staged_project_bundle, copy_project_bundle
@@ -43,6 +48,75 @@ def _rewrite_stage_paths(obj: Any, replacements: Sequence[tuple[str, str]]) -> A
     if isinstance(obj, dict):
         return {k: _rewrite_stage_paths(v, replacements) for k, v in obj.items()}
     return obj
+
+
+def _record_session_pid(session_pids_file: Path, pid: int | None, project: Path) -> None:
+    if pid is None or int(pid) <= 1:
+        return
+    pids: list[int] = []
+    if session_pids_file.is_file():
+        with suppress(OSError, ValueError):
+            existing = json.loads(session_pids_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                if isinstance(existing.get("pids"), list):
+                    pids.extend(int(item) for item in existing["pids"] if isinstance(item, int))
+                elif isinstance(existing.get("odesktop_pid"), int):
+                    pids.append(int(existing["odesktop_pid"]))
+    if int(pid) not in pids:
+        pids.append(int(pid))
+    payload = {"odesktop_pid": int(pid), "pids": pids, "project": str(project)}
+    tmp = session_pids_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, session_pids_file)
+
+
+def _reap_session_pids(session_pids_file: Path, *, grace_seconds: float = 1.0) -> list[int]:
+    """Explicitly reap any surviving isolated AEDT desktop PIDs recorded in session_pids.json."""
+    if not session_pids_file.is_file():
+        return []
+    try:
+        data = json.loads(session_pids_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    candidates: list[int] = []
+    if isinstance(data.get("odesktop_pid"), int):
+        candidates.append(int(data["odesktop_pid"]))
+    if isinstance(data.get("pids"), list):
+        for item in data["pids"]:
+            if isinstance(item, int) and item not in candidates:
+                candidates.append(item)
+    self_pid = os.getpid()
+    alive = [pid for pid in candidates if pid > 1 and pid != self_pid and _pid_is_alive(pid)]
+    if not alive:
+        return []
+    reaped: list[int] = []
+    for pid in alive:
+        reaped.append(pid)
+        if os.name == "nt":
+            with suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+        else:
+            with suppress(ProcessLookupError, OSError):
+                os.kill(pid, signal.SIGTERM)
+    if os.name != "nt" and grace_seconds > 0:
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline and any(_pid_is_alive(pid) for pid in reaped):
+            time.sleep(0.05)
+        for pid in reaped:
+            if _pid_is_alive(pid):
+                with suppress(ProcessLookupError, OSError):
+                    os.kill(pid, signal.SIGKILL)
+    return reaped
 
 
 def _parse_ansys_progress(stdout_tail: str, stderr_tail: str) -> dict[str, Any]:
@@ -193,7 +267,9 @@ def _validate_ansys_plan(value: Any) -> dict[str, Any]:
     if scope["resource_kind"] != backend.resource_kind or len(scope["read_paths"]) != 1:
         raise ValueError(f"{backend.runtime} requires one {backend.resource_kind} source")
     if not selectors.get("version") or (
-        backend.resource_kind == "aedt-project" and not selectors.get("design")
+        backend.resource_kind == "aedt-project"
+        and plan["runtime"] != "ansys.pyaedt.desktop"
+        and not selectors.get("design")
     ):
         raise ValueError("An exact SDK version and applicable design are required")
     expected_writes = 0 if plan["effect"] == "observe" else 1 + bool(scope["artifacts"])
@@ -225,25 +301,30 @@ def execute_native_program(
     redact_paths: bool = True,
     binding: dict | None = None,
     admission: dict | None = None,
+    stage_root: str | Path | None = None,
 ) -> dict[str, Any]:
     plan = _validate_ansys_plan(value)
     assert_admission(admission or {})
     if plan["mode"] == "live" and not binding:
         raise ExecutionError(
-            "session_unavailable", "Bind a captured or owned AEDT session for live execution"
+            "session_unavailable", "Bind a captured AEDT session for live execution"
         )
     run_dir = agent_home(ensure=True) / "runtime" / "native-runs" / uuid.uuid4().hex
     run_dir.mkdir(parents=True)
     request_path, result_path = run_dir / "request.json", run_dir / "result.json"
     progress_file = run_dir / "progress.json"
-    stage_root: Path | None = None
+    session_pids_file = run_dir / "session_pids.json"
+    resolved_stage: Path | None = None
     if plan["mode"] != "live":
-        if plan["effect"] == "mutate" and plan["scope"].get("write_paths"):
-            stage_parent = Path(plan["scope"]["write_paths"][0]).expanduser().resolve().parent
+        if stage_root is not None:
+            resolved_stage = Path(stage_root).expanduser().resolve()
         else:
-            stage_parent = agent_home(ensure=True) / "runtime" / "native-stages"
-        stage_root = stage_parent / (".native-" + uuid.uuid4().hex)
-        stage_root.mkdir(parents=True, exist_ok=True)
+            if plan["effect"] == "mutate" and plan["scope"].get("write_paths"):
+                stage_parent = Path(plan["scope"]["write_paths"][0]).expanduser().resolve().parent
+            else:
+                stage_parent = agent_home(ensure=True) / "runtime" / "native-stages"
+            resolved_stage = stage_parent / (".native-" + uuid.uuid4().hex)
+        resolved_stage.mkdir(parents=True, exist_ok=True)
     request_path.write_text(
         json.dumps(
             {
@@ -251,7 +332,7 @@ def execute_native_program(
                 "redact_paths": redact_paths,
                 "binding": binding,
                 "admission": admission,
-                **({"stage_root": str(stage_root)} if stage_root is not None else {}),
+                **({"stage_root": str(resolved_stage)} if resolved_stage is not None else {}),
                 "progress_file": str(progress_file),
             }
         ),
@@ -262,8 +343,8 @@ def execute_native_program(
             plan["mode"] != "live" and plan["transaction"]["strategy"] == "adapter_staging"
         )
         watch_dirs = [run_dir]
-        if stage_root is not None:
-            watch_dirs.append(stage_root)
+        if resolved_stage is not None:
+            watch_dirs.append(resolved_stage)
         emit_progress(
             {
                 "phase": "starting",
@@ -273,7 +354,7 @@ def execute_native_program(
         )
 
         def _on_progress(raw: dict[str, Any]) -> None:
-            solver_prog = _tail_aedt_solver_progress(stage_root, progress_file)
+            solver_prog = _tail_aedt_solver_progress(resolved_stage, progress_file)
             parsed = _parse_ansys_progress(raw.get("stdout_tail", ""), raw.get("stderr_tail", ""))
             merged = dict(parsed)
             if solver_prog is not None:
@@ -327,11 +408,14 @@ def execute_native_program(
             )
         return record["result"]
     except ExecutionError as exc:
-        if stage_root is not None and stage_root.exists():
-            retain_stage(stage_root, uncertain=exc.uncertain)
+        if resolved_stage is not None and resolved_stage.exists():
+            retain_stage(resolved_stage, uncertain=exc.uncertain)
         exc.evidence["run_record"] = str(run_dir)
         retain_stage(run_dir, uncertain=exc.uncertain)
         raise
+    finally:
+        if plan["mode"] != "live":
+            _reap_session_pids(session_pids_file)
 
 
 def execute_bound_program(
@@ -361,14 +445,18 @@ def execute_bound_program(
         raise ValueError("Live write scope must identify the selected source project")
     if not live and output is not None and output == source:
         raise ValueError("Background and offline mutations require a distinct output")
+    source_has_aedb = (
+        backend.resource_kind == "aedt-project" and source.with_suffix(".aedb").is_dir()
+    )
     if (
         not live
         and output is not None
-        and (output.exists() or output.with_suffix(".aedb").exists())
+        and (output.exists() or (source_has_aedb and output.with_suffix(".aedb").exists()))
     ):
         raise FileExistsError("Output project or database already exists")
     stage_dir: Path | None = Path(stage_root).expanduser().resolve() if stage_root else None
     progress_path = Path(progress_file).expanduser().resolve() if progress_file else None
+    session_pids_file = progress_path.parent / "session_pids.json" if progress_path else None
     succeeded = False
     app = None
     path = source
@@ -418,13 +506,10 @@ def execute_bound_program(
         app = backend.open(path, scope["selectors"], mode=mode, binding=binding)
         helpers._api = app
         context["helpers"] = helpers
-        if progress_path is not None:
+        if session_pids_file is not None:
             with suppress(Exception):
                 pid = int(app.odesktop.GetProcessID()) if hasattr(app, "odesktop") else None
-                (progress_path.parent / "session_pids.json").write_text(
-                    json.dumps({"odesktop_pid": pid, "project": str(path)}),
-                    encoding="utf-8",
-                )
+                _record_session_pid(session_pids_file, pid, path)
         assert_admission(admission)
         result = execute_python(
             plan["program"], app, context, max_output_bytes=plan["limits"]["max_output_bytes"]
@@ -436,6 +521,10 @@ def execute_bound_program(
             app = None
             app = backend.open(path, scope["selectors"], mode=mode)
             helpers._api = app
+            if session_pids_file is not None:
+                with suppress(Exception):
+                    pid = int(app.odesktop.GetProcessID()) if hasattr(app, "odesktop") else None
+                    _record_session_pid(session_pids_file, pid, path)
         if plan["validation"]["program"] is not None:
             verification = execute_python(
                 plan["validation"]["program"],

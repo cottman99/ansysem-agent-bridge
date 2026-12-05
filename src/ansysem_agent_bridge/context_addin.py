@@ -1,4 +1,4 @@
-"""Install and reconcile AEDT context menus and Automation-tab actions."""
+"""Install and reconcile the single Copy for AI AEDT Automation action and right-click menus."""
 # ruff: noqa: E501
 
 from __future__ import annotations
@@ -19,15 +19,45 @@ from typing import Any
 PANEL = "Panel_PyAEDT_Installer"
 LEGACY_PANEL = "Panel_EDA_Agent"
 LEGACY_SHARED_PANEL = "Panel_PyAEDT_Extensions"
+
+TOOL_LABEL = "Copy for AI"
+TOOL_DIRECTORY = "CopyAgentContext"
 TOOLS = {
-    "Stage Selection for Agent": "stage_agent_selection.py",
-    "Use Current Design with Agent": "use_current_design.py",
-    "Copy Agent Context": "copy_agent_context.py",
-    "Agent Connection Status": "agent_connection_status.py",
+    TOOL_LABEL: "copy_agent_context.py",
 }
+TOOL_DIRECTORIES = {
+    TOOL_LABEL: TOOL_DIRECTORY,
+}
+LEGACY_DIRECTORIES = (
+    "StageSelectionforAgent",
+    "StageAgentSelection",
+    "Stage Selection for Agent",
+    "UseCurrentDesignwithAgent",
+    "UseCurrentDesign",
+    "Use Current Design with Agent",
+    "AgentConnectionStatus",
+    "Agent Connection Status",
+    "Copy Agent Context",
+    "Copy for AI",
+    "EDA Agent Menus",
+)
+LEGACY_BUTTON_NAMES = (
+    "Stage Selection for Agent",
+    "StageSelectionforAgent",
+    "StageAgentSelection",
+    "Use Current Design with Agent",
+    "UseCurrentDesignwithAgent",
+    "UseCurrentDesign",
+    "Agent Connection Status",
+    "AgentConnectionStatus",
+    "Copy Agent Context",
+    "CopyAgentContext",
+    TOOL_LABEL,
+)
 MANIFEST = ".ansysem-agent-context.json"
-TOOL_DIRECTORIES = {name: name.replace(" ", "") for name in TOOLS}
-OWNED_DIRECTORIES = (*TOOL_DIRECTORIES.values(), *TOOLS, "EDA Agent Menus")
+OWNED_DIRECTORIES = (TOOL_DIRECTORY,)
+_EXPECTED_ROOT_PY = frozenset({"run_pyaedt_toolkit_script.py"})
+_EXPECTED_LIB_PY = frozenset({"copy_agent_context.py", "native_selection.py"})
 
 
 def _configured_personal_lib(profile_id: str | None = None) -> Path:
@@ -48,6 +78,18 @@ def _configured_personal_lib(profile_id: str | None = None) -> Path:
     )
 
 
+def _runtime_version() -> str:
+    try:
+        return importlib.metadata.version("eda-bridge-runtime")
+    except importlib.metadata.PackageNotFoundError:
+        try:
+            import eda_bridge_runtime
+
+            return str(getattr(eda_bridge_runtime, "__version__", "dev"))
+        except ImportError:
+            return "unknown"
+
+
 def _signature() -> dict[str, Any]:
     from . import __version__
 
@@ -55,15 +97,13 @@ def _signature() -> dict[str, Any]:
         Path(__file__),
         Path(__file__).with_name("aedt_context_tool.py"),
         Path(__file__).with_name("clipboard_owner.py"),
-        Path(__file__).with_name("popover_daemon.py"),
-        Path(__file__).with_name("grpc_selection_helper.py"),
         Path(__file__).with_name("profiles.py"),
         Path(__file__).with_name("context_menu.py"),
     ]
     sources.extend(sorted(_assets_root().glob("*.py")))
     return {
         "bridge_version": __version__,
-        "runtime_version": importlib.metadata.version("eda-bridge-runtime"),
+        "runtime_version": _runtime_version(),
         "python": os.path.abspath(sys.executable),
         "source_sha256": hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest(),
     }
@@ -76,7 +116,7 @@ def _backup(root: Path) -> Path:
     destination = agent_home(ensure=True) / "addin-backups" / stamp
     destination.mkdir(parents=True)
     project = root / "Toolkits" / "Project"
-    for name in ("TabConfig.xml", MANIFEST, *OWNED_DIRECTORIES):
+    for name in ("TabConfig.xml", MANIFEST, *OWNED_DIRECTORIES, *LEGACY_DIRECTORIES):
         path = project / name
         if path.is_dir():
             shutil.copytree(path, destination / name)
@@ -120,83 +160,52 @@ def _assets_root() -> Path:
     return Path(__file__).parent / "aedt_addin_assets"
 
 
-def _fast_stage_launcher_source(*, bridge_python: str) -> str:
-    """Direct IronPython launcher (~15-25 ms): skips PyAEDT & extension_error_handler."""
+def _fast_copy_launcher_source(*, bridge_python: str) -> str:
+    """Direct IronPython Copy for AI launcher (~15-50 ms, zero PyAEDT import, zero popups)."""
     return (
-        "# Fast millisecond-latency Stage Selection launcher (Plan 2 + Plan 4).\n"
-        "# Runs directly inside AEDT IronPython: zero PyAEDT import, zero gRPC reconnect.\n"
+        "# Fast Copy for AI launcher. Runs directly inside AEDT IronPython:\n"
+        "# zero PyAEDT import, zero gRPC reconnect, zero modal popups.\n"
         "import json\n"
         "import os\n"
-        "import socket\n"
-        "import time\n"
         "\n"
         "_BRIDGE_PYTHON = " + repr(bridge_python) + "\n"
         "\n"
-        "def _agent_home():\n"
-        "    h = os.environ.get('ANSYSEM_AGENT_HOME')\n"
-        "    if h:\n"
-        "        return os.path.expanduser(h)\n"
-        "    return os.path.join(os.path.expanduser('~'), '.ansysem-agent')\n"
-        "\n"
-        "def _state_path():\n"
-        "    disp = (os.environ.get('DISPLAY') or 'default').strip()\n"
-        "    safe = ''.join(c if (c.isalnum() or c in ('-', '_')) else '_' for c in disp)\n"
-        "    return os.path.join(_agent_home(), 'runtime', 'popover-daemon-' + safe + '.json')\n"
-        "\n"
-        "def _send_to_daemon(state_file, identity):\n"
-        "    if not os.path.isfile(state_file):\n"
-        "        return False\n"
-        "    try:\n"
-        "        with open(state_file, 'r') as fh:\n"
-        "            info = json.load(fh)\n"
-        "        s = socket.create_connection((str(info['host']), int(info['port'])), 0.4)\n"
-        "        try:\n"
-        "            msg = json.dumps({'token': info['token'], 'cmd': 'show', 'identity': identity}) + '\\n'\n"
-        "            s.sendall(msg.encode('utf-8'))\n"
-        "            data = s.recv(4096)\n"
-        "            resp = json.loads(data.decode('utf-8')) if data else {}\n"
-        "            return bool(resp.get('ok'))\n"
-        "        finally:\n"
-        "            s.close()\n"
-        "    except Exception:\n"
-        "        return False\n"
-        "\n"
-        "def _spawn_daemon(daemon_script):\n"
+        "def _run_copy_for_ai():\n"
+        "    base = os.path.join(\n"
+        "        oDesktop.GetPersonalLibDirectory(), 'Toolkits', 'Project', 'CopyAgentContext'\n"
+        "    )\n"
+        "    captured = os.environ.get('ANSYSEM_CONTEXT_CAPTURE')\n"
+        "    if not captured:\n"
+        "        ns_file = os.path.join(base, 'Lib', 'native_selection.py')\n"
+        "        ns = {'__name__': 'eda_agent_native_selection'}\n"
+        "        with open(ns_file, 'r') as fh:\n"
+        "            exec(compile(fh.read(), ns_file, 'exec'), ns)\n"
+        "        identity = ns['capture'](oDesktop, 'auto')\n"
+        "        captured = json.dumps(identity, ensure_ascii=True)\n"
         "    if os.name == 'posix':\n"
         "        import subprocessdotnet as subprocess\n"
-        "        py_bin = '/usr/bin/python3' if os.path.isfile('/usr/bin/python3') else _BRIDGE_PYTHON\n"
         "    else:\n"
         "        import subprocess\n"
-        "        py_bin = _BRIDGE_PYTHON\n"
         "    env = dict(os.environ)\n"
+        "    env['ANSYSEM_CONTEXT_CAPTURE'] = captured\n"
+        "    env['ANSYSEM_CONTEXT_BOOTSTRAPPED'] = '1'\n"
         "    if os.name == 'posix':\n"
-        "        env.pop('LD_LIBRARY_PATH', None)\n"
-        "    cmd = [py_bin, daemon_script, '--grpc-python', _BRIDGE_PYTHON]\n"
-        "    subprocess.Popen(cmd, env=env)\n"
-        "\n"
-        "def _run_fast_stage():\n"
-        "    base = os.path.join(oDesktop.GetPersonalLibDirectory(), 'Toolkits', 'Project', 'StageSelectionforAgent', 'Lib')\n"
-        "    ns_file = os.path.join(base, 'native_selection.py')\n"
-        "    ns = {'__name__': 'eda_agent_native_selection'}\n"
-        "    with open(ns_file, 'r') as fh:\n"
-        "        exec(compile(fh.read(), ns_file, 'exec'), ns)\n"
-        "    identity = ns['capture'](oDesktop, 'auto')\n"
-        "    st_path = _state_path()\n"
-        "    if _send_to_daemon(st_path, identity):\n"
-        "        return\n"
-        "    _spawn_daemon(os.path.join(base, 'popover_daemon.py'))\n"
-        "    deadline = time.time() + 3.0\n"
-        "    while time.time() < deadline:\n"
-        "        time.sleep(0.06)\n"
-        "        if _send_to_daemon(st_path, identity):\n"
-        "            return\n"
-        "    oDesktop.AddMessage('', '', 1, 'EDA Agent popover daemon did not respond in time.')\n"
+        "        for key in ('LD_LIBRARY_PATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'TKPATH'):\n"
+        "            env.pop(key, None)\n"
+        "    cmd = [_BRIDGE_PYTHON, '-m', 'ansysem_agent_bridge.aedt_context_tool', 'copy']\n"
+        "    kwargs = {'env': env}\n"
+        "    if os.name == 'nt':\n"
+        "        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)\n"
+        "    proc = subprocess.Popen(cmd, **kwargs)\n"
+        "    rc = proc.wait()\n"
+        "    if rc != 0:\n"
+        "        oDesktop.AddMessage('', '', 2, 'Copy for AI exited with code ' + str(rc))\n"
         "\n"
         "try:\n"
-        "    _run_fast_stage()\n"
+        "    _run_copy_for_ai()\n"
         "except Exception as _exc:\n"
         "    try:\n"
-        "        oDesktop.AddMessage('', '', 2, 'EDA Agent Stage error: ' + str(_exc))\n"
+        "        oDesktop.AddMessage('', '', 2, 'Copy for AI error: ' + str(_exc))\n"
         "    except Exception:\n"
         "        pass\n"
     )
@@ -209,6 +218,29 @@ def _pyaedt_icon() -> Path:
     if not icon.is_file():
         raise RuntimeError(f"PyAEDT Automation icon is missing: {icon}")
     return icon
+
+
+def _prune_stale_artifacts(project: Path) -> list[str]:
+    """Delete stale legacy toolkit directories and removed helper scripts."""
+    pruned: list[str] = []
+    for legacy in LEGACY_DIRECTORIES:
+        old = project / legacy
+        if old.is_dir():
+            shutil.rmtree(old)
+            pruned.append(legacy)
+    tool_dir = project / TOOL_DIRECTORY
+    if tool_dir.is_dir():
+        for py_file in list(tool_dir.glob("*.py")):
+            if py_file.name not in _EXPECTED_ROOT_PY:
+                py_file.unlink(missing_ok=True)
+                pruned.append(str(py_file.relative_to(project)))
+        lib_dir = tool_dir / "Lib"
+        if lib_dir.is_dir():
+            for py_file in list(lib_dir.glob("*.py")):
+                if py_file.name not in _EXPECTED_LIB_PY:
+                    py_file.unlink(missing_ok=True)
+                    pruned.append(str(py_file.relative_to(project)))
+    return pruned
 
 
 def install(
@@ -225,12 +257,9 @@ def install(
     ):
         raise ValueError("version, port, and process_id must be provided together")
     try:
-        import eda_bridge_runtime  # noqa: F401
         from ansys.aedt.core.extensions.customize_automation_tab import add_script_to_menu
     except ImportError as exc:
-        raise RuntimeError(
-            "PyAEDT and eda-bridge-runtime are required for the Context Add-in"
-        ) from exc
+        raise RuntimeError("PyAEDT is required to install the AEDT Context Add-in") from exc
     desktop = None
     if all(value is not None for value in live_args):
         desktop = _connect_desktop(version=str(version), port=int(port), process_id=int(process_id))
@@ -248,7 +277,7 @@ def install(
         )
     backup = _backup(root)
     project = root / "Toolkits" / "Project"
-    previous_manifest = {}
+    previous_manifest: dict[str, Any] = {}
     with suppress(OSError, ValueError):
         previous_manifest = json.loads((project / MANIFEST).read_text(encoding="utf-8"))
     _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
@@ -268,8 +297,7 @@ def install(
             raise RuntimeError(f"PyAEDT did not install Context Add-in action: {name}")
         installed.append(name)
     # Linux AEDT treats spaces in toolkit script paths as argument separators:
-    # those actions disappear from the ribbon and do not launch from Toolkit.
-    # Keep readable labels separate from the stable, whitespace-free paths.
+    # keep the whitespace-free directory (CopyAgentContext) and display "Copy for AI".
     tab_config = project / "TabConfig.xml"
     tree = ET.parse(tab_config)
     for button in tree.iter("button"):
@@ -277,30 +305,22 @@ def install(
             if button.get("label") == directory:
                 button.set("label", label)
     tree.write(tab_config, encoding="utf-8", xml_declaration=True)
-    shutil.copy2(
-        _assets_root() / "native_selection.py",
-        project / TOOL_DIRECTORIES["Copy Agent Context"] / "Lib" / "native_selection.py",
-    )
-    # Replace PyAEDT's slow extension_error_handler wrapper on Stage Selection with
-    # our direct in-process IronPython -> pre-warmed popover daemon launcher (~15-25 ms).
-    stage_dir = project / TOOL_DIRECTORIES["Stage Selection for Agent"]
-    stage_lib = stage_dir / "Lib"
-    stage_lib.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(_assets_root() / "native_selection.py", stage_lib / "native_selection.py")
-    shutil.copy2(Path(__file__).with_name("popover_daemon.py"), stage_lib / "popover_daemon.py")
-    (stage_dir / "run_pyaedt_toolkit_script.py").write_text(
-        _fast_stage_launcher_source(bridge_python=os.path.abspath(sys.executable)),
+
+    tool_dir = project / TOOL_DIRECTORY
+    lib_dir = tool_dir / "Lib"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(_assets_root() / "native_selection.py", lib_dir / "native_selection.py")
+    (tool_dir / "run_pyaedt_toolkit_script.py").write_text(
+        _fast_copy_launcher_source(bridge_python=os.path.abspath(sys.executable)),
         encoding="utf-8",
     )
+
     from . import context_menu
 
     menu = context_menu.install(
         root, desktop=desktop, registration=previous_manifest.get("right_click"), backup=backup
     )
-    for legacy in (*TOOLS, "EDA Agent Menus"):
-        old = project / legacy
-        if old.is_dir():
-            shutil.rmtree(old)
+    pruned = _prune_stale_artifacts(project)
     if desktop:
         desktop.odesktop.RefreshToolkitUI()
     checksums = {
@@ -309,7 +329,7 @@ def install(
         for path in sorted((project / name).rglob("*"))
         if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
     }
-    manifest = {"schema_version": 1, **_signature(), "files": checksums, "right_click": menu}
+    manifest = {"schema_version": 2, **_signature(), "files": checksums, "right_click": menu}
     (project / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     _remember(root, profile_id)
     verified = status(root)
@@ -321,6 +341,7 @@ def install(
         "status": verified["status"],
         "personal_lib": str(root),
         "installed": installed,
+        "pruned": pruned,
         "refresh_required": desktop is None,
         "live_session": bool(desktop),
         "backup": str(backup),
@@ -357,14 +378,20 @@ def status(personal_lib: str | Path | None = None) -> dict[str, Any]:
         }
         for name, asset in TOOLS.items()
     }
-    manifest = {}
+    manifest: dict[str, Any] = {}
     with suppress(OSError, ValueError):
-        manifest = json.loads((project_root / MANIFEST).read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict):
-        manifest = {}
+        loaded = json.loads((project_root / MANIFEST).read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            manifest = loaded
     current = bool(manifest) and all(manifest.get(k) == v for k, v in _signature().items())
     intact = _files_intact(project_root, manifest.get("files"))
-    ready = all(all(checks.values()) for checks in actions.values()) and current and intact
+    stale_dirs_present = any((project_root / d).exists() for d in LEGACY_DIRECTORIES)
+    ready = (
+        all(all(checks.values()) for checks in actions.values())
+        and current
+        and intact
+        and not stale_dirs_present
+    )
     from . import context_menu
 
     menu = context_menu.status(manifest.get("right_click"))
@@ -479,13 +506,11 @@ def refresh(*, version: str, port: int, process_id: int) -> dict[str, Any]:
 
 
 def uninstall(personal_lib: str | Path | None = None) -> dict[str, Any]:
-    from ansys.aedt.core.extensions.customize_automation_tab import tab_map
-
     from .config import load_config, save_config
 
     root = Path(personal_lib).expanduser().resolve() if personal_lib else _configured_personal_lib()
     backup = _backup(root)
-    project_root = root / "Toolkits" / tab_map("Project")
+    project_root = root / "Toolkits" / "Project"
     from . import context_menu
 
     with suppress(FileNotFoundError):
@@ -493,7 +518,7 @@ def uninstall(personal_lib: str | Path | None = None) -> dict[str, Any]:
         context_menu.uninstall(manifest.get("right_click"), backup=backup)
     removed = []
     _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
-    for name in OWNED_DIRECTORIES:
+    for name in (*OWNED_DIRECTORIES, *LEGACY_DIRECTORIES):
         owned = project_root / name
         if owned.is_dir():
             shutil.rmtree(owned)
@@ -515,13 +540,26 @@ def uninstall(personal_lib: str | Path | None = None) -> dict[str, Any]:
 
 
 def _remove_owned_buttons(root: Path, *, panels: tuple[str, ...]) -> None:
+    del panels
     tab_config = root / "Toolkits" / "Project" / "TabConfig.xml"
     if not tab_config.is_file():
         return
-    from ansys.aedt.core.extensions.tabconfig_parser import TabConfigParser
-
-    parser = TabConfigParser(tab_config)
-    for panel in panels:
-        for name in (*TOOLS, *TOOL_DIRECTORIES.values()):
-            parser.remove_button(panel, name)
-    parser.save(tab_config)
+    try:
+        tree = ET.parse(tab_config)
+    except (OSError, ET.ParseError):
+        return
+    owned_labels = set(LEGACY_BUTTON_NAMES)
+    owned_prefixes = tuple(f"{d}/" for d in (*OWNED_DIRECTORIES, *LEGACY_DIRECTORIES))
+    xml_root = tree.getroot()
+    changed = False
+    for parent in xml_root.iter():
+        for child in list(parent):
+            if child.tag != "button":
+                continue
+            label = child.get("label") or ""
+            script = child.get("script") or ""
+            if label in owned_labels or script.startswith(owned_prefixes):
+                parent.remove(child)
+                changed = True
+    if changed:
+        tree.write(tab_config, encoding="utf-8", xml_declaration=True)

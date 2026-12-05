@@ -11,7 +11,7 @@ from ansysem_agent_bridge.project_bundle import (
 )
 
 
-def test_complete_project_bundle(tmp_path: Path) -> None:
+def test_complete_project_bundle_with_aedb(tmp_path: Path) -> None:
     project = tmp_path / "synthetic.aedt"
     project.write_text("synthetic fixture", encoding="utf-8")
     aedb = tmp_path / "synthetic.aedb"
@@ -19,16 +19,30 @@ def test_complete_project_bundle(tmp_path: Path) -> None:
     (aedb / "edb.def").write_text("synthetic", encoding="utf-8")
     result = inspect_project_bundle(project, redact_paths=True)
     assert result["bundle_complete"] is True
+    assert result["project_kind"] == "aedt-edb-bundle"
     assert result["project"] == "synthetic.aedt"
     assert len(result["project_sha256"]) == 64
 
 
-def test_missing_aedb_is_not_complete(tmp_path: Path) -> None:
-    project = tmp_path / "synthetic.aedt"
+def test_standalone_3d_aedt_without_aedb_is_complete(tmp_path: Path) -> None:
+    project = tmp_path / "antenna3d.aedt"
+    project.write_text("$begin 'AnsoftProject'\n$begin 'HFSSModel'\n", encoding="utf-8")
+    result = inspect_project_bundle(project)
+    assert result["bundle_complete"] is True
+    assert result["project_kind"] == "aedt-standalone"
+    assert result["aedb_exists"] is False
+    assert result["reason"] is None
+    assert len(bundle_content_sha256(project)) == 64
+    assert len(bundle_state_revision(project)) == 64
+
+
+def test_corrupt_aedb_missing_edb_def_is_not_complete(tmp_path: Path) -> None:
+    project = tmp_path / "corrupt.aedt"
     project.write_text("synthetic fixture", encoding="utf-8")
+    (tmp_path / "corrupt.aedb").mkdir()
     result = inspect_project_bundle(project)
     assert result["bundle_complete"] is False
-    assert result["reason"] == "aedb_missing"
+    assert result["reason"] == "edb_definition_missing"
 
 
 def test_rejects_non_aedt_path(tmp_path: Path) -> None:
@@ -50,6 +64,7 @@ def test_bundle_copy_is_isolated_and_reports_copy_strategy(tmp_path: Path) -> No
     assert copied["strategy"] in {"copy", "mixed", "reflink"}
     assert copied["file_count"] == 3
     assert copied["logical_bytes"] > 0
+    assert copied["has_aedb"] is True
     assert bundle_content_sha256(destination) != ""
     destination.write_text("candidate", encoding="utf-8")
     assert source.read_text(encoding="utf-8") == "source"
