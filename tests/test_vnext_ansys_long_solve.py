@@ -60,8 +60,10 @@ def test_ansys_copy_solve_uses_max_runtime_not_wait_seconds(tmp_path: Path, monk
     )
     monkeypatch.setattr(
         "ansysem_agent_bridge.runtime_adapter.execute_native_program",
-        lambda plan, **_kw: captured_plans.append(plan)
-        or {"program_result": {"ok": True}, "validation_result": {"status": "passed"}},
+        lambda plan, **_kw: (
+            captured_plans.append(plan)
+            or {"program_result": {"ok": True}, "validation_result": {"status": "passed"}}
+        ),
     )
 
     from ansysem_agent_bridge.runtime_adapter import build_runtime
@@ -154,8 +156,10 @@ def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monke
     )
     monkeypatch.setattr(
         "ansysem_agent_bridge.runtime_adapter.execute_native_program",
-        lambda plan, **_kw: captured_plans.append(plan)
-        or {"program_result": {"ok": True}, "validation_result": {"status": "passed"}},
+        lambda plan, **_kw: (
+            captured_plans.append(plan)
+            or {"program_result": {"ok": True}, "validation_result": {"status": "passed"}}
+        ),
     )
 
     rt = build_runtime(tmp_path / "ledger.sqlite3")
@@ -252,10 +256,9 @@ def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path)
         get_setup=lambda n: fake_setup if n == "HFSS Setup 1" else None,
         analyze_setup=lambda name, cores=1: analyzed_calls.append((name, cores)) or True,
         post=SimpleNamespace(get_solution_data=lambda **kw: fake_sd),
-        export_touchstone=lambda setup, sweep, output_file: Path(output_file).write_text(
-            "! ts\n", encoding="utf-8"
-        )
-        and output_file,
+        export_touchstone=lambda setup, sweep, output_file: (
+            Path(output_file).write_text("! ts\n", encoding="utf-8") and output_file
+        ),
     )
     helpers = AnsysCopySolveHelpers(
         fake_api,
