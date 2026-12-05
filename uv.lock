@@ -8,15 +8,17 @@ resolution-markers = [
 
 [[package]]
 name = "ansysem-agent-bridge"
-version = "0.3.0a3"
+version = "0.4.0a1"
 source = { editable = "." }
 dependencies = [
-    { name = "beautifulsoup4" },
     { name = "eda-bridge-runtime" },
-    { name = "html2text" },
 ]
 
 [package.optional-dependencies]
+rich = [
+    { name = "beautifulsoup4" },
+    { name = "html2text" },
+]
 test = [
     { name = "jsonschema" },
     { name = "pytest" },
@@ -25,9 +27,9 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "beautifulsoup4", specifier = ">=4.12,<5" },
-    { name = "eda-bridge-runtime", specifier = ">=0.2.0a2,<0.3" },
-    { name = "html2text", specifier = ">=2024.2.26" },
+    { name = "beautifulsoup4", marker = "extra == 'rich'", specifier = ">=4.12,<5" },
+    { name = "eda-bridge-runtime", specifier = ">=0.3.0a1,<0.4" },
+    { name = "html2text", marker = "extra == 'rich'", specifier = ">=2024.2.26" },
     { name = "jsonschema", marker = "extra == 'test'", specifier = ">=4.23,<5" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8,<10" },
     { name = "ruff", marker = "extra == 'test'", specifier = ">=0.12,<1" },
@@ -67,11 +69,11 @@ wheels = [
 
 [[package]]
 name = "eda-bridge-runtime"
-version = "0.2.0a2"
+version = "0.3.0a1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ef/d7/3988e4689c08748f936cd62e5f2d58066af85fbcffebac2207bdc2d059ea/eda_bridge_runtime-0.2.0a2.tar.gz", hash = "sha256:adda5584b7c3efaf27f5a76df7d2032b754ef4977666531ea7648a2ed10f9401", size = 5969078 }
+sdist = { url = "https://files.pythonhosted.org/packages/95/e3/8baad4b9a4be4859c7fbcc41515f386cee80f83c81aca8c76538aacd7d42/eda_bridge_runtime-0.3.0a1.tar.gz", hash = "sha256:193dcfe7390291e40ee6d075e54adaf78bfd33c43f27472012d4744a0168d1b1", size = 6095789 }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6f/47/f9b3b3fb327e411a0a76eb46d96e2ea6e3032ac647bb2c054e53ccb95c3e/eda_bridge_runtime-0.2.0a2-py3-none-any.whl", hash = "sha256:dd05c2763d8d7b6e9c8f247c49bd03145e84bbb99389795991c91544d885ac03", size = 96446 },
+    { url = "https://files.pythonhosted.org/packages/09/c0/d659f88c15b030f1bf3185f9e8bbd61e2f70e0bfe78506d26bf6290c2f07/eda_bridge_runtime-0.3.0a1-py3-none-any.whl", hash = "sha256:894903bc0ce40cdf01141bed7ef2abde4a50242d029f5fd26ef3214e017f52d0", size = 170977 },
 ]
 
 [[package]]
