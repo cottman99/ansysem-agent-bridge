@@ -1,4 +1,4 @@
-# Ansys Electronics Desktop Context Guide (`v0.5.0a1`)
+# Ansys Electronics Desktop Context Guide (`v0.5.0a3`)
 
 ## Single-Action `Copy for AI` Workflow
 
@@ -6,19 +6,23 @@
 2. Click **`Copy for AI`** (right-click context menu or the single Automation-tab button).
    - Runs IronPython-first in **~15–50 ms** with zero cold `ansys.aedt.core` import, stat-only revision binding, and zero popups/modals.
    - Atomically writes a full `eda.context-ref/v1` JSON record (including exact `session {pid, port, display}`, `eda_version`, `hostname`, and `branch_items[]` for tree `/Item` clicks) to `~/.ansysem-agent/contexts/<id>.json`.
-   - Copies one short, human-readable Markdown link to your clipboard:
+   - Copies one short, human-readable Markdown link to your clipboard (default `EDA_COPY_LINK_FORMAT=mcp-resource`; also supports `eda` or `at`):
 
 ```markdown
-[HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10)
+[HFSS 3D@lab-gpu · PatchAnt · Port1](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F9b4e10)
 ```
 
 3. Paste one or more links — even mixing remote SSH HFSS with local Keysight ADS — directly into your AI agent chat box:
 
 ![Mixing local ADS and remote HFSS as native inline capsules in DeepSeek Harness](assets/readme/v05-dsh-inline-chips.png)
 
-4. Or type **`@`** in DeepSeek Harness / Claude Code (or **`#`** in VS Code Copilot) to pick directly from recent captures via MCP Resources (`eda://c/<id>`):
+4. Or trigger native **`@`** pickers in **Codex Desktop App** (`@` → `EDA Bridge Runtime`), **DeepSeek Harness** (`@`), **Claude Code CLI** / **Gemini CLI** / **OpenCode CLI** (`@`), or **VS Code Native Chat** (`Add Context → MCP Resources`) to pick recent captures (`eda://c/<id>`) and active live sessions (`eda://live/<conn>`):
 
-![Native @ autocomplete picking recent EDA captures](assets/readme/v05-dsh-at-picker.png)
+| Codex Desktop App (`@` → `EDA Bridge Runtime`) | DeepSeek Harness (`@`) |
+| :---: | :---: |
+| ![Codex Desktop App two-step @ picker](assets/readme/v05-codex-at-picker.png) | ![DeepSeek Harness @ picker](assets/readme/v05-dsh-at-picker.png) |
+
+> **Codex vs DSH quick rule:** In **Codex Desktop App / VS Code**, pick via **`@` → `EDA Bridge Runtime`** for clickable `resourceMention` cards (`Ctrl+V` plain text stays escaped text yet resolves cleanly via `eda.context`). In **DeepSeek Harness**, both `@` and `Ctrl+V` paste collapse immediately into blue inline chips.
 
 ## Add-in Maintenance
 
