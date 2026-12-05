@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0a3 - 2026-12-06
+
+- Fix live `validate_code` rejecting normal return dicts lacking a magic `"status": "passed"` key (preventing false rollback in live AEDT sessions).
+- Eliminate redundant 2nd AEDT cold start (`fresh_reopen`) when `validate_code` is omitted, and skip full `.aedb`/`.aedt` SHA-256 hashing when `source_fingerprints` is not required.
+- Support Plan A lean execution lanes:
+  - `eda.run(mode="live")` (default; alias `"live_patch"`): direct live AEDT edits with single `Undo` or `branch_name` rollback and zero implicit save.
+  - `eda.run(mode="background")` (`isolate_copy=False`, `strategy="in_place"`): detached zero-copy in-place solve with artifacts isolated under `<agent_home>/runs/<patch_id>/artifacts`.
+  - `eda.run(mode="copy_solve")` (`isolate_copy=True`): explicit opt-in bounded isolated copy under `<agent_home>/isolated_runs/<patch_id>/` (auto-pruned to at most 3 runs unless `stage_dir` is set).
+- Skip Worker admission ticket checks when `leases` is empty.
+- Require `eda-bridge-runtime>=0.5.0a3,<0.6` (which also adds `hfss3dlayout` and Ansys product aliases to `normalize_eda_name`).
+
 ## 0.5.0a2 - 2026-12-05
 
 - Emit native capsule-ready copy links by default from **`Copy for AI`** (`[HFSS@host · <Design> · <Selection>](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)`, configurable via `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at` and `EDA_MCP_SERVER_NAME`) while preserving canonical `eda.context-ref/v1` JSON (`uri: "eda://c/<id>"`).

@@ -145,7 +145,11 @@ def test_infer_aedt_design_name_used_when_cellview_omitted(tmp_path: Path, monke
     assert captured_plans[0]["scope"]["selectors"]["design"] == "CustomViaDesign"
     assert captured_plans[0]["scope"]["artifacts"] == ["summary.json"]
     assert len(captured_plans[0]["scope"]["write_paths"]) == 2
-    assert captured_plans[0]["scope"]["write_paths"][1].endswith("_patch_infer_artifacts")
+    assert "isolated_runs" in captured_plans[0]["scope"]["write_paths"][0]
+    assert captured_plans[0]["scope"]["write_paths"][1].endswith("artifacts")
+    assert captured_plans[0]["transaction"]["promotion"] == "direct"
+    assert captured_plans[0]["transaction"]["fresh_reopen"] is False
+    assert captured_plans[0]["validation"]["program"] is None
 
 
 def test_ansys_helpers_sweep_sparams_preflight_and_prof_progress(tmp_path: Path) -> None:
@@ -453,3 +457,126 @@ def test_sdk_docs_indexes_helpers_and_bridge_info_gates_manifest(
     adapter._invalidate_manifest_cache()
     adapter.op_bridge_info(RequestV2(operation="bridge.info", payload={"include_manifest": True}))
     assert len(calls) == 2
+
+
+def test_ansys_background_in_place_and_no_double_launch_and_flexible_validation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ansysem_agent_bridge import native_program
+
+    assert native_program._validation_failed({"selection": ["P1", "P2"]}) is False
+    assert native_program._validation_failed({"status": "passed"}) is False
+    assert native_program._validation_failed({"status": "failed"}) is True
+    assert native_program._validation_failed({"ok": False}) is True
+    assert native_program._validation_failed(False) is True
+
+    monkeypatch.setenv("ANSYSEM_AGENT_HOME", str(tmp_path / "agent_home"))
+    aedt = tmp_path / "PatchAnt.aedt"
+    aedt.write_text(
+        "$begin 'AnsoftProject'\n"
+        "$begin 'HFSSModel'\n"
+        "Name='HFSSDesign1'\n"
+        "$end 'HFSSModel'\n"
+        "$end 'AnsoftProject'\n",
+        encoding="utf-8",
+    )
+
+    open_calls: list[Path] = []
+    save_calls: list[int] = []
+
+    class _FakeBackend:
+        runtime = "ansys.pyaedt.hfss"
+        resource_kind = "aedt-project"
+
+        def open(self, path: Path, _selectors: dict, *, mode: str, binding=None):
+            del mode, binding
+            open_calls.append(Path(path))
+            return SimpleNamespace(project=str(path))
+
+        def save(self, _app) -> None:
+            save_calls.append(1)
+
+        def close(self, _app, *, mode: str) -> None:
+            del mode
+
+    monkeypatch.setattr(native_program, "backend_for", lambda _rt, _mode: _FakeBackend())
+    monkeypatch.setattr(
+        native_program,
+        "copy_project_bundle",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("copy_project_bundle must not run for in_place")
+        ),
+    )
+    monkeypatch.setattr(
+        native_program,
+        "bundle_content_sha256",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("bundle_content_sha256 must not run when source_fingerprints is empty")
+        ),
+    )
+    monkeypatch.setattr(
+        "ansysem_agent_bridge.runtime_adapter.select_installation",
+        lambda _v=None: SimpleNamespace(version="2026.1"),
+    )
+    monkeypatch.setattr(
+        "ansysem_agent_bridge.runtime_adapter.execute_native_program",
+        lambda plan, **kw: native_program.execute_bound_program(
+            plan,
+            redact_paths=False,
+            binding=None,
+            admission=kw.get("admission") or {},
+            stage_root=kw.get("stage_root"),
+        ),
+    )
+
+    adapter = AnsysBridgeAdapter()
+    # 1. Zero-copy in-place background run with flexible validate_code dict (no magic status key)
+    res_bg = adapter.execute_copy_solve_sync(
+        RequestV2(
+            operation="eda.copy_solve",
+            target={"workspace_or_project": str(aedt), "eda_version": "2026.1"},
+            payload={
+                "patch_id": "patch_bg_inplace",
+                "isolate_copy": False,
+                "code": "def run(api, context):\n    return {'metrics': {'s11_db': -18.2}}\n",
+                "validate_code": (
+                    "def validate(api, context):\n    return {'checked': True, 'ports': ['P1']}\n"
+                ),
+            },
+        )
+    )
+    assert res_bg["in_place"] is True
+    assert res_bg["workspace"] == str(aedt.resolve())
+    assert res_bg["validation_result"] == {"checked": True, "ports": ["P1"]}
+    assert len(open_calls) == 1
+    assert open_calls[0] == aedt.resolve()
+    assert len(save_calls) == 1
+    assert (Path(res_bg["artifact_root"]) / "summary.json").is_file()
+    assert not any(p.name.startswith("PatchAnt_patch_") for p in tmp_path.iterdir())
+
+    # 2. Opt-in isolated copy without validate_code must NOT launch a 2nd AEDT session
+    open_calls.clear()
+    copy_calls: list[tuple[Path, Path]] = []
+
+    def _fake_copy_bundle(src: Path, dst: Path) -> None:
+        copy_calls.append((Path(src), Path(dst)))
+        Path(dst).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
+
+    monkeypatch.setattr(native_program, "copy_project_bundle", _fake_copy_bundle)
+    res_iso = adapter.execute_copy_solve_sync(
+        RequestV2(
+            operation="eda.copy_solve",
+            target={"workspace_or_project": str(aedt), "eda_version": "2026.1"},
+            payload={
+                "patch_id": "patch_iso_fast",
+                "isolate_copy": True,
+                "code": "def run(api, context):\n    return {'metrics': {'s11_db': -21.0}}\n",
+            },
+        )
+    )
+    assert res_iso["in_place"] is False
+    assert "isolated_runs" in res_iso["workspace"]
+    assert len(copy_calls) == 1
+    assert len(open_calls) == 1  # single AEDT open — zero wasted fresh_reopen!
+    assert (Path(res_iso["artifact_root"]) / "summary.json").is_file()
+    assert not any(p.name.startswith("PatchAnt_patch_") for p in tmp_path.iterdir())

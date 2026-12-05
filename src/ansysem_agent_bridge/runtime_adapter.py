@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -84,6 +85,18 @@ _BLOCK_TO_RUNTIME = {
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _prune_oldest_dirs(root: Path, *, keep: int = 2) -> None:
+    """Keep at most ``keep`` newest child directories inside ``root``."""
+    if not root.is_dir():
+        return
+    children = [p for p in root.iterdir() if p.is_dir()]
+    if len(children) <= keep:
+        return
+    children.sort(key=lambda p: p.stat().st_mtime)
+    for stale in children[:-keep]:
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def runtime_state_dir() -> Path:
@@ -1181,7 +1194,15 @@ try:
                 entrypoint="validate",
                 max_output_bytes=1048576,
             )
-            if val_res.get("status") != "passed":
+            _val_failed = val_res is False or (
+                isinstance(val_res, dict)
+                and (
+                    val_res.get("ok") is False
+                    or str(val_res.get("status") or "").strip().lower()
+                    in {"failed", "error", "invalid"}
+                )
+            )
+            if _val_failed:
                 if action == "live_patch":
                     with contextlib.suppress(Exception):
                         if branch_name and app is not None:
@@ -1353,7 +1374,11 @@ finally:
             },
             "prompt_hint": (
                 "Ansys Electronics Desktop bridge (HFSS, HFSS 3D Layout, PyAEDT, PyEDB). "
-                "In eda.copy_solve use context['helpers'].configure_discrete_sweep(...) and "
+                "Default eda.run(mode='live') edits the active AEDT project directly "
+                "(single Undo or branch_name, no auto-save). "
+                "Use mode='background' for zero-copy in-place solves or "
+                "mode='copy_solve' for bounded isolated copies. "
+                "Use context['helpers'].configure_discrete_sweep(...) and "
                 "solve_and_extract_sparams(...); read summary.json/sparams.json from artifact_root."
             ),
         }
@@ -1653,8 +1678,8 @@ finally:
         inst = select_installation(str(want_version) if want_version else None)
         version = str(inst.version or want_version or "2026.1")
         patch_id = str(request.payload.get("patch_id") or f"patch_{uuid.uuid4().hex[:10]}")
+        isolate_copy = bool(request.payload.get("isolate_copy", True))
         stage_dir = request.payload.get("stage_dir")
-
         requested_design = cv.split(":", 1)[-1] if ":" in cv else (cv or None)
         runtime_name, exec_mode, resource_kind, design_name = detect_copy_solve_runtime(
             source,
@@ -1662,29 +1687,98 @@ finally:
             target=target,
             explicit_runtime=request.payload.get("runtime"),
         )
+        selectors: dict[str, Any] = {"version": version}
+        if resource_kind != "edb-database" and design_name:
+            selectors["design"] = design_name
 
-        if resource_kind == "edb-database":
-            output_path = source.parent / f"{source.stem}_{patch_id}.aedb"
-            from .native_program import _fingerprint
-
-            src_fp = _fingerprint(source, resource_kind)
-            selectors: dict[str, Any] = {"version": version}
-        else:
-            output_path = source.parent / f"{source.stem}_{patch_id}.aedt"
-            from .project_bundle import bundle_content_sha256
-
-            src_fp = bundle_content_sha256(source)
-            selectors = {"version": version}
-            if design_name:
-                selectors["design"] = design_name
-
-        artifact_output = source.parent / f"{source.stem}_{patch_id}_artifacts"
         validate_code = request.payload.get("validate_code")
-        val_source = (
-            str(validate_code)
+        val_program = (
+            {"language": "python", "source": str(validate_code)}
             if isinstance(validate_code, str) and validate_code.strip()
-            else "def validate(api, context):\n    return {'status': 'passed'}\n"
+            else None
         )
+        limits = {
+            "timeout_seconds": max(
+                30,
+                min(86400, int(request.payload.get("max_runtime_seconds") or 3600)),
+            ),
+            "stall_timeout_seconds": (
+                900
+                if request.payload.get("stall_timeout_seconds") is None
+                else max(0, min(86400, int(request.payload["stall_timeout_seconds"])))
+            ),
+            "max_output_bytes": 1048576,
+        }
+
+        if not isolate_copy:
+            artifact_output = (
+                Path(str(stage_dir)).expanduser().resolve()
+                if stage_dir
+                else agent_home(ensure=True) / "runs" / patch_id / "artifacts"
+            )
+            plan = {
+                "schema_version": "eda.native-program/v1",
+                "runtime": runtime_name,
+                "mode": exec_mode,
+                "effect": "mutate",
+                "program": {"language": "python", "source": code},
+                "scope": {
+                    "resource_kind": resource_kind,
+                    "selectors": selectors,
+                    "read_paths": [str(source)],
+                    "write_paths": [str(artifact_output)],
+                    "artifacts": ["summary.json"],
+                },
+                "transaction": {
+                    "strategy": "in_place",
+                    "source_fingerprints": {},
+                    "fresh_reopen": False,
+                    "promotion": "none",
+                },
+                "validation": {
+                    "program": val_program,
+                    "required_artifacts": ["summary.json"],
+                },
+                "limits": limits,
+            }
+            result = execute_native_program(
+                plan,
+                redact_paths=False,
+                admission=admission,
+            )
+            promoted_art = str(result.get("artifact_root") or artifact_output)
+            return {
+                "patch_id": patch_id,
+                "in_place": True,
+                "runtime": runtime_name,
+                "workspace": str(source),
+                "output_workspace": str(source),
+                "artifact_root": promoted_art,
+                "program_result": result.get("program_result"),
+                "validation_result": result.get("validation_result"),
+                "metrics": (result.get("validation_result") or {}).get("metrics")
+                or (result.get("program_result") or {}).get("metrics"),
+                "artifacts": [promoted_art],
+            }
+
+        # Explicit opt-in isolated copy: keep copies in bounded managed scratch dir (max 3),
+        # never littering *_patch_* copies beside the user's project unless stage_dir is set.
+        suffix = ".aedb" if resource_kind == "edb-database" else ".aedt"
+        if stage_dir:
+            out_parent = Path(str(stage_dir)).expanduser().resolve()
+            out_parent.mkdir(parents=True, exist_ok=True)
+            output_path = out_parent / f"{source.stem}_{patch_id}{suffix}"
+            artifact_output = out_parent / f"{source.stem}_{patch_id}_artifacts"
+            stage_root_arg = str(out_parent / f".native-{patch_id}")
+        else:
+            iso_root = agent_home(ensure=True) / "isolated_runs"
+            iso_root.mkdir(parents=True, exist_ok=True)
+            _prune_oldest_dirs(iso_root, keep=2)
+            run_bucket = iso_root / patch_id
+            run_bucket.mkdir(parents=True, exist_ok=True)
+            output_path = run_bucket / f"{source.stem}{suffix}"
+            artifact_output = run_bucket / "artifacts"
+            stage_root_arg = str(run_bucket / ".stage")
         plan = {
             "schema_version": "eda.native-program/v1",
             "runtime": runtime_name,
@@ -1700,36 +1794,26 @@ finally:
             },
             "transaction": {
                 "strategy": "adapter_staging",
-                "source_fingerprints": {str(source): src_fp},
-                "fresh_reopen": True,
-                "promotion": "on_validation",
+                "source_fingerprints": {},
+                "fresh_reopen": bool(val_program is not None),
+                "promotion": "direct",
             },
             "validation": {
-                "program": {"language": "python", "source": val_source},
+                "program": val_program,
                 "required_artifacts": ["summary.json"],
             },
-            "limits": {
-                "timeout_seconds": max(
-                    30,
-                    min(86400, int(request.payload.get("max_runtime_seconds") or 3600)),
-                ),
-                "stall_timeout_seconds": (
-                    900
-                    if request.payload.get("stall_timeout_seconds") is None
-                    else max(0, min(86400, int(request.payload["stall_timeout_seconds"])))
-                ),
-                "max_output_bytes": 1048576,
-            },
+            "limits": limits,
         }
         result = execute_native_program(
             plan,
             redact_paths=False,
             admission=admission,
-            stage_root=stage_dir,
+            stage_root=stage_root_arg,
         )
         promoted_art = str(result.get("artifact_root") or artifact_output)
         return {
             "patch_id": patch_id,
+            "in_place": False,
             "runtime": runtime_name,
             "workspace": str(output_path),
             "output_workspace": str(output_path),
@@ -1854,13 +1938,14 @@ class DurableAnsysService:
 
     def _submit_copy_solve(self, request: RequestV2, started: float) -> ResponseV2:
         target = self.adapter._hydrate_target(request.target)
-        ws, _ = self.adapter._extract_workspace_and_cellview(target, request.payload)
         patch_id = str(request.payload.get("patch_id") or f"patch_{uuid.uuid4().hex[:10]}")
-        if ws:
-            stage_parent = Path(ws).expanduser().resolve().parent
+        isolate_copy = bool(request.payload.get("isolate_copy", True))
+        if request.payload.get("stage_dir"):
+            stage_dir = str(Path(str(request.payload["stage_dir"])).expanduser().resolve())
+        elif not isolate_copy:
+            stage_dir = str(agent_home(ensure=True) / "runs" / patch_id)
         else:
-            stage_parent = runtime_state_dir() / "native-stages"
-        stage_dir = str(request.payload.get("stage_dir") or (stage_parent / f".native-{patch_id}"))
+            stage_dir = str(agent_home(ensure=True) / "isolated_runs" / patch_id)
         enriched = RequestV2(
             operation=request.operation,
             target=target,
@@ -1892,6 +1977,7 @@ class DurableAnsysService:
                 data={
                     "patch_id": job["patch_id"],
                     "job_id": job["job_id"],
+                    "in_place": not isolate_copy,
                     "stage_dir": job["stage_dir"],
                 },
                 error=None,
