@@ -60,6 +60,13 @@ def capture(odesktop, scope="auto"):
     if scope in ("auto", "canvas"):
         editor = design.GetActiveEditor()
         if editor is None or "GetSelections" not in dir(editor):
+            dtype = text_type(design.GetDesignType())
+            fallback_ed = "Layout" if "Layout" in dtype else "3D Modeler"
+            try:
+                editor = design.SetActiveEditor(fallback_ed)
+            except Exception:
+                editor = None
+        if editor is None or "GetSelections" not in dir(editor):
             if scope == "canvas":
                 raise RuntimeError("The active editor does not expose a selection API.")
         else:

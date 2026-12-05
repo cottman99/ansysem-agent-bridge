@@ -209,7 +209,7 @@ def _normalize_operation(operation: Any) -> dict[str, Any]:
                 not isinstance(value, list)
                 or len(value) != 2
                 or any(
-                    not isinstance(part, (str, int, float)) or isinstance(part, bool)
+                    not isinstance(part, str | int | float) or isinstance(part, bool)
                     for part in value
                 )
             ):

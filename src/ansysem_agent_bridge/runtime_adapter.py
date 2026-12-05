@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import time
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +20,7 @@ from . import __version__
 from .aedt_context_tool import store_context
 from .capabilities import capability_map
 from .config import agent_home
-from .discovery import select_installation
+from .discovery import discover_installations, select_installation
 from .docs_backend import docs_status, get_doc, query_docs
 from .experience_shortcuts import (
     compiled_shortcut_binding,
@@ -119,6 +124,11 @@ _OPERATIONS = {
     "workspace.reconcile": {"handler": "_execute_workspace_reconcile", "mutates": True},
     "workspace.rollback": {"handler": "_execute_workspace_rollback", "mutates": True},
     "workspace.status": {"handler": "_execute_workspace_status", "mutates": False},
+    "vnext.context": {"handler": "_execute_vnext_context", "mutates": False},
+    "vnext.inspect": {"handler": "_execute_vnext_run", "mutates": False},
+    "vnext.run": {"handler": "_execute_vnext_run", "mutates": True},
+    "vnext.rollback": {"handler": "_execute_vnext_rollback", "mutates": True},
+    "vnext.job_status": {"handler": "_execute_vnext_job_status", "mutates": False},
 }
 
 _CERTIFIED_WORKFLOWS = {"layout.build", "layout.solve", "model.apply"}
@@ -249,6 +259,28 @@ def _materialize_context_native_plan(
     return plan
 
 
+_DESIGN_BLOCK_RE = re.compile(
+    r"\$begin\s+'(?:PlanarEMCircuit|HFSSModel|HFSS3DLayout|Maxwell3DModel|Q3DModel|CircuitDesign)'"
+    r"[\s\S]{0,400}?Name='([^']+)'"
+)
+_DESIGN_EDITOR_RE = re.compile(r"DesignEditor='([^']+)'")
+
+
+def _infer_aedt_design_name(project_path: Path) -> str | None:
+    """Return the first real design name declared inside an .aedt ASCII project file."""
+    try:
+        with project_path.open("r", encoding="utf-8", errors="ignore") as stream:
+            head = stream.read(4 * 1024 * 1024)
+    except OSError:
+        return None
+    match = _DESIGN_BLOCK_RE.search(head) or _DESIGN_EDITOR_RE.search(head)
+    if match:
+        name = match.group(1).strip()
+        if name:
+            return name
+    return None
+
+
 class _AnsysAdapterBase:
     @staticmethod
     def resource_keys(request):
@@ -257,6 +289,23 @@ class _AnsysAdapterBase:
 
         resolved = DurableAnsysService._resolve_context(request)
         target = dict(resolved.target)
+        if (
+            resolved.operation == "vnext.run"
+            and str((resolved.payload or {}).get("mode") or "") == "copy_solve"
+        ):
+            source = (
+                resolved.payload.get("workspace")
+                or target.get("workspace")
+                or target.get("project")
+                or "unresolved"
+            )
+            canonical = (
+                os.path.normcase(str(Path(str(source)).expanduser().resolve()))
+                if source != "unresolved"
+                else "unresolved"
+            )
+            patch_id = str(resolved.payload.get("patch_id") or resolved.request_id)
+            return (f"ansys-electronics-desktop:copy_solve:{canonical}:{patch_id}",)
         resource = resolved.payload.get("resource_id") or target.get("resource_id")
         handle = resolved.payload.get("release_handle") or target.get("release_handle")
         if resource and handle:
@@ -661,7 +710,7 @@ class _AnsysAdapterBase:
 
             return describe(
                 str(request.payload.get("query") or ""),
-                sdk=str(request.payload.get("sdk", "pyaedt")),
+                sdk=str(request.payload.get("sdk") or "all"),
                 limit=int(request.payload.get("limit", 6)),
             )
         explicit_root = self._value(request, "docs_root")
@@ -1064,6 +1113,878 @@ class _AnsysAdapterBase:
             retain_candidate=bool(request.payload.get("retain_candidate")),
         )
 
+    @staticmethod
+    def _vnext_manifest_cache_path() -> Path:
+        return Path.home() / ".ansysem-agent" / "runtime" / "vnext-manifest-cache.json"
+
+    def _read_vnext_manifest_cache(
+        self, cache_key: str, *, ttl_seconds: float = 15.0
+    ) -> dict[str, Any] | None:
+        p = self._vnext_manifest_cache_path()
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        entry = data.get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        ts = entry.get("cached_at")
+        manifest = entry.get("manifest")
+        if not isinstance(ts, int | float) or not isinstance(manifest, dict):
+            return None
+        if (time.time() - float(ts)) > ttl_seconds:
+            return None
+        return manifest
+
+    def _write_vnext_manifest_cache(self, cache_key: str, manifest: dict[str, Any]) -> None:
+        p = self._vnext_manifest_cache_path()
+        data: dict[str, Any] = {}
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[cache_key] = {"cached_at": time.time(), "manifest": manifest}
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(p)
+        except Exception:
+            pass
+
+    def _invalidate_vnext_manifest_cache(self) -> None:
+        p = self._vnext_manifest_cache_path()
+        try:
+            if p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+
+    def _execute_vnext_context(self, request, context=None):
+        del context
+
+        version = ""
+        try:
+            inst = select_installation(request.target.get("version"))
+            version = str(inst.version or "")
+        except Exception:
+            try:
+                from .discovery import discover_installations
+
+                found = discover_installations()
+                preferred = next((x for x in found if getattr(x, "executable", None)), None)
+                chosen = preferred or (found[0] if found else None)
+                version = str(getattr(chosen, "version", "") or "")
+            except Exception:
+                version = ""
+
+        from .popover_daemon import (
+            _load_batch_unlocked,
+            _write_private_json,
+            queue_flock,
+            staging_file_path,
+        )
+
+        display = request.target.get("display") or os.environ.get("DISPLAY")
+        staging_path = staging_file_path(display=display)
+        staged_batch = None
+        dismissed_ids = {
+            str(gid) for gid in ((request.payload or {}).get("dismissed_origin_ids") or []) if gid
+        }
+        with queue_flock(staging_path):
+            if staging_path.is_file():
+                staged_batch = _load_batch_unlocked(staging_path)
+            if (
+                dismissed_ids
+                and isinstance(staged_batch, dict)
+                and isinstance(staged_batch.get("groups"), list)
+            ):
+                orig_groups = staged_batch["groups"]
+                kept = [g for g in orig_groups if str(g.get("group_id") or "") not in dismissed_ids]
+                if len(kept) != len(orig_groups):
+                    for idx, grp in enumerate(kept, start=1):
+                        grp["label"] = f"#{idx}"
+                    staged_batch["groups"] = kept
+                    staged_batch["revision"] = int(staged_batch.get("revision") or 0) + 1
+                    staged_batch["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    _write_private_json(staging_path, staged_batch)
+
+        fingerprints: dict[str, str] = {}
+        if isinstance(staged_batch, dict):
+            for group in staged_batch.get("groups") or []:
+                ws = str(group.get("workspace") or "").strip()
+                cv = str(group.get("cellview") or "").strip()
+                if ws and Path(ws).exists():
+                    try:
+                        from .project_bundle import bundle_content_sha256
+
+                        fingerprints[f"{ws}|{cv}"] = "sha256:" + bundle_content_sha256(Path(ws))
+                    except Exception:
+                        pass
+
+        active_session: dict[str, Any] = {
+            "profile": request.target.get("profile"),
+            "display": display,
+            "version": version,
+        }
+        if bool((request.payload or {}).get("include_manifest")):
+            ws_key = request.target.get("workspace") or ""
+            cv_key = request.target.get("cellview") or ""
+            cache_key = f"{display or ''}|{version}|{ws_key}|{cv_key}"
+            manifest = self._read_vnext_manifest_cache(cache_key)
+            if manifest is None:
+                try:
+                    raw_manifest = self._aedt_live_subprocess(
+                        request=request,
+                        req_payload={
+                            "action": "manifest",
+                            "workspace": (request.payload or {}).get("workspace")
+                            or request.target.get("workspace"),
+                            "cellview": (request.payload or {}).get("cellview")
+                            or request.target.get("cellview"),
+                        },
+                        wait_sec=15,
+                    )
+                    if isinstance(raw_manifest, dict) and raw_manifest.get("ok"):
+                        manifest = raw_manifest.get("design_manifest")
+                        if isinstance(manifest, dict):
+                            self._write_vnext_manifest_cache(cache_key, manifest)
+                except Exception:
+                    manifest = None
+            if isinstance(manifest, dict):
+                if manifest.get("project"):
+                    active_session["project"] = manifest["project"]
+                if manifest.get("project_path"):
+                    active_session["workspace"] = manifest["project_path"]
+                if manifest.get("design"):
+                    active_session["design"] = manifest["design"]
+                if manifest.get("cellview"):
+                    active_session["cellview"] = manifest["cellview"]
+                active_session["design_manifest"] = manifest
+
+        return {
+            "status": "passed",
+            "version": version,
+            "active_session": active_session,
+            "fingerprints": fingerprints,
+            "staged_batch": staged_batch,
+        }
+
+    @staticmethod
+    def _vnext_patch_store_path() -> Path:
+        return Path.home() / ".ansysem-agent" / "runtime" / "vnext-patches.json"
+
+    def _load_vnext_patches(self) -> dict[str, Any]:
+        p = self._vnext_patch_store_path()
+        if not p.is_file():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_vnext_patches(self, patches: dict[str, Any]) -> None:
+        p = self._vnext_patch_store_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(patches, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+
+    def _aedt_live_subprocess(
+        self,
+        *,
+        request,
+        req_payload: dict[str, Any],
+        wait_sec: int = 60,
+    ) -> dict[str, Any]:
+        """Run a fast synchronous inspect, live_patch, or rollback action on live AEDT gRPC."""
+        inst = None
+        try:
+            inst = select_installation(request.target.get("version"))
+        except Exception:
+            found = discover_installations()
+            inst = next((x for x in found if getattr(x, "executable", None)), None) or (
+                found[0] if found else None
+            )
+        if inst is None:
+            raise RuntimeError("No Ansys AEDT installation found for live gRPC action")
+
+        version = str(getattr(inst, "version", "") or request.target.get("version") or "2026.1")
+        inst_root = str(getattr(inst, "root", "") or "")
+        env = dict(os.environ)
+        if inst_root:
+            parts = version.split(".")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                tag = parts[0][-2:] + parts[1]
+                env.setdefault(f"ANSYSEM_ROOT{tag}", inst_root)
+            if os.name == "posix":
+                prev_ld = env.get("LD_LIBRARY_PATH", "")
+                env["LD_LIBRARY_PATH"] = inst_root + (os.pathsep + prev_ld if prev_ld else "")
+        if request.target.get("display"):
+            env.setdefault("DISPLAY", str(request.target["display"]))
+
+        runner = """
+import contextlib, json, re, sys, time
+from pathlib import Path
+req_path, res_path = sys.argv[1], sys.argv[2]
+req = json.loads(open(req_path, encoding="utf-8").read())
+import ansys.aedt.core
+from ansys.aedt.core.generic.general_methods import active_sessions
+from eda_bridge_runtime.python_execution import execute_python
+
+want_ver = req.get("version") or "2026.1"
+found = None
+for ver in (want_ver, "2026.1", "2025.2", "2025.1", "2027.1"):
+    try:
+        sess = active_sessions(version=ver)
+    except Exception:
+        sess = {}
+    if sess:
+        pid, port = next(iter(sess.items()))
+        found = (ver, int(port), int(pid))
+        break
+if found is None:
+    raise RuntimeError("No live AEDT gRPC session is available")
+
+ver, port, pid = found
+desktop = ansys.aedt.core.Desktop(
+    new_desktop=False,
+    version=ver,
+    port=port,
+    aedt_process_id=pid,
+    close_on_exit=False,
+)
+class _InspectApi:
+    def __init__(self, app, desktop, pyaedt, reason=None):
+        self.app = app
+        self.desktop = desktop
+        self.pyaedt = pyaedt
+        self.odesktop = desktop.odesktop
+        self._reason = reason
+    def __getattr__(self, name):
+        if self.app is not None and hasattr(self.app, name):
+            return getattr(self.app, name)
+        extra = f" ({self._reason})" if self._reason else ""
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'{extra}")
+    def __dir__(self):
+        names = {"app", "desktop", "pyaedt", "odesktop"}
+        if self.app is not None:
+            names.update(dir(self.app))
+        return sorted(names)
+
+started = time.monotonic()
+try:
+    action = req.get("action") or "inspect"
+    raw_projs = desktop.project_list() if callable(desktop.project_list) else desktop.project_list
+    open_projs = [str(p) for p in list(raw_projs or [])]
+    cv = str(req.get("cellview") or "")
+    proj_name, design_name = (cv.split(":", 1) + [""])[:2] if ":" in cv else ("", "")
+    want_ws = str(req.get("workspace") or "").strip()
+    if not proj_name and want_ws.lower().endswith(".aedt"):
+        proj_name = Path(want_ws).stem
+    if proj_name and proj_name not in open_projs and action in {"inspect", "live_patch"}:
+        raise RuntimeError(
+            f"Project {proj_name!r} is not open in live AEDT (open projects: {open_projs}). "
+            "To inspect completed copy_solve outputs, read the promoted artifact_root files "
+            "(summary.json / sparams.json / .sNp) instead of eda_inspect, or open the project."
+        )
+    if not proj_name:
+        proj_name = open_projs[0] if open_projs else ""
+    if proj_name and not design_name:
+        raw_designs = (
+            desktop.design_list(proj_name)
+            if callable(desktop.design_list)
+            else desktop.design_list
+        )
+        designs = list(raw_designs or [])
+        design_name = designs[0] if designs else ""
+    app = None
+    attach_reason = None
+    if proj_name and design_name:
+        try:
+            app = ansys.aedt.core.get_pyaedt_app(proj_name, design_name)
+        except Exception as exc:
+            attach_reason = f"Failed to attach PyAEDT to {proj_name}:{design_name}: {exc}"
+            if action in {"inspect", "live_patch"}:
+                raise RuntimeError(attach_reason) from exc
+    elif action in {"inspect", "live_patch"}:
+        raise RuntimeError(
+            f"Could not resolve open AEDT project/design "
+            f"(open projects: {open_projs}, cellview: {cv!r})."
+        )
+    if action == "rollback":
+        rb_mode = req.get("rollback_mode")
+        if rb_mode == "aedt_undo":
+            undone = False
+            if app is not None and getattr(app, "odesign", None) is not None:
+                try:
+                    app.odesign.Undo()
+                    undone = True
+                except Exception:
+                    undone = False
+            if not undone:
+                oproj = desktop.odesktop.SetActiveProject(proj_name)
+                oproj.Undo()
+            out = {
+                "ok": True,
+                "rolled_back": True,
+                "rollback_mode": "aedt_undo",
+                "project": proj_name,
+                "design": design_name,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+            }
+        elif rb_mode == "delete_branch":
+            branch_design = req.get("branch_name") or design_name
+            fallback = req.get("source_design")
+            if app is not None:
+                ok_del = app.delete_design(branch_design, fallback_design=fallback)
+            else:
+                oproj = desktop.odesktop.SetActiveProject(proj_name)
+                oproj.DeleteDesign(branch_design)
+                ok_del = True
+            if not ok_del:
+                raise RuntimeError(f"Failed to delete AEDT branch design {branch_design!r}")
+            out = {
+                "ok": True,
+                "rolled_back": True,
+                "rollback_mode": "delete_branch",
+                "project": proj_name,
+                "design": fallback or "",
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+            }
+        else:
+            raise RuntimeError(f"Unsupported AEDT live rollback_mode: {rb_mode!r}")
+    elif action == "manifest":
+        def _sweep_meta(sw):
+            props = getattr(sw, "props", None)
+            if not isinstance(props, dict):
+                return {"name": str(getattr(sw, "name", "")), "enabled": None, "points": None}
+            enabled = None
+            spec_text = ""
+            points = None
+            inner = props.get("Properties") if isinstance(props.get("Properties"), dict) else None
+            if inner is not None and "Enable" in inner:
+                en = inner.get("Enable")
+                en_str = str(en).strip().lower()
+                enabled = en if isinstance(en, bool) else en_str in {"true", "1", "yes"}
+            elif "Enabled" in props:
+                en = props.get("Enabled")
+                en_str = str(en).strip().lower()
+                enabled = en if isinstance(en, bool) else en_str in {"true", "1", "yes"}
+            sweeps_blk = props.get("Sweeps") if isinstance(props.get("Sweeps"), dict) else None
+            if sweeps_blk is not None and sweeps_blk.get("Data") is not None:
+                spec_text = str(sweeps_blk.get("Data") or "").strip()
+            elif isinstance(props.get("Frequencies"), (list, tuple)):
+                freqs = list(props.get("Frequencies") or [])
+                points = len(freqs)
+                if freqs:
+                    spec_text = f"{freqs[0]} .. {freqs[-1]} ({points} pts)"
+            elif props.get("RangeCount") is not None:
+                with contextlib.suppress(Exception):
+                    points = int(props.get("RangeCount"))
+                spec_parts = (
+                    props.get("RangeType"),
+                    props.get("RangeStart"),
+                    props.get("RangeEnd"),
+                    props.get("RangeCount"),
+                )
+                spec_text = " ".join(str(x) for x in spec_parts if x is not None)
+            if points is None and spec_text:
+                toks = [t for t in spec_text.replace(";", " ").replace(",", " ").split() if t]
+                if toks and toks[0].upper() in {"LINC", "DEC", "LOG"} and len(toks) >= 4:
+                    with contextlib.suppress(Exception):
+                        points = int(toks[3])
+                elif toks and toks[0].upper() == "LIN" and len(toks) >= 4:
+                    with contextlib.suppress(Exception):
+                        def _to_hz(s):
+                            pat = r"([+-]?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*([A-Za-z]*)"
+                            m = re.fullmatch(pat, str(s).strip())
+                            if not m:
+                                raise ValueError(s)
+                            val = float(m.group(1))
+                            unit = m.group(2).lower()
+                            scales = {
+                                "hz": 1.0,
+                                "": 1.0,
+                                "khz": 1e3,
+                                "mhz": 1e6,
+                                "ghz": 1e9,
+                                "thz": 1e12,
+                            }
+                            return val * scales[unit]
+                        f0, f1, step = _to_hz(toks[1]), _to_hz(toks[2]), _to_hz(toks[3])
+                        if step > 0 and f1 >= f0:
+                            points = int(round((f1 - f0) / step)) + 1
+                elif toks and toks[0].upper() not in {"LINC", "LIN", "DEC", "LOG"}:
+                    points = len(toks)
+            item = {"name": str(getattr(sw, "name", "")), "enabled": enabled, "points": points}
+            if spec_text:
+                item["spec"] = spec_text[:120]
+            return item
+
+        proj_file = ""
+        if app is not None:
+            proj_file = str(getattr(app, "project_file", "") or "")
+            if not proj_file and getattr(app, "project_path", None) and proj_name:
+                proj_file = str(Path(app.project_path) / f"{proj_name}.aedt")
+        setups_out = []
+        if app is not None:
+            with contextlib.suppress(Exception):
+                for s in (getattr(app, "setups", None) or []):
+                    sws = []
+                    for sw in (getattr(s, "sweeps", None) or []):
+                        with contextlib.suppress(Exception):
+                            sws.append(_sweep_meta(sw))
+                    setups_out.append({"name": str(getattr(s, "name", "")), "sweeps": sws})
+        exc_out = []
+        if app is not None:
+            with contextlib.suppress(Exception):
+                exc_out = [str(x) for x in list(getattr(app, "excitation_names", None) or [])[:40]]
+        vars_out = {}
+        if app is not None:
+            with contextlib.suppress(Exception):
+                vm = getattr(app, "variable_manager", None)
+                if vm is not None:
+                    vnames = list(
+                        getattr(vm, "independent_variable_names", None)
+                        or getattr(vm, "variable_names", None)
+                        or []
+                    )
+                    for vname in vnames[:40]:
+                        with contextlib.suppress(Exception):
+                            vars_out[str(vname)] = str(vm[vname].expression)
+        out = {
+            "ok": True,
+            "design_manifest": {
+                "open_projects": open_projs,
+                "project": proj_name,
+                "project_path": proj_file,
+                "design": design_name,
+                "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
+                "setups": setups_out,
+                "excitation_names": exc_out,
+                "variables": vars_out,
+            },
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+        }
+    else:
+        source_design = design_name
+        branch_name = str(req.get("branch_name") or "").strip() or None
+        if action == "live_patch" and branch_name and app is not None:
+            ok_dup = app.duplicate_design(branch_name, save_after_duplicate=False)
+            if not ok_dup:
+                raise RuntimeError(f"Failed to duplicate AEDT design as {branch_name!r}")
+            design_name = branch_name
+            app = ansys.aedt.core.get_pyaedt_app(proj_name, branch_name)
+        api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core, reason=attach_reason)
+        src_cv = f"{proj_name}:{source_design}" if proj_name and source_design else cv
+        ctx = {
+            "workspace": req.get("workspace"),
+            "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
+            "source_cellview": src_cv,
+            "staged_batch": req.get("staged_batch"),
+            "groups": req.get("groups") or [],
+            "mode": action,
+        }
+        prog_res = execute_python(
+            {"language": "python", "source": req["code"]},
+            api,
+            ctx,
+            max_output_bytes=1048576,
+        )
+        val_res = None
+        val_code = req.get("validate_code")
+        if isinstance(val_code, str) and val_code.strip():
+            val_res = execute_python(
+                {"language": "python", "source": val_code},
+                api,
+                ctx,
+                entrypoint="validate",
+                max_output_bytes=1048576,
+            )
+            if val_res.get("status") != "passed":
+                if action == "live_patch":
+                    with contextlib.suppress(Exception):
+                        if branch_name and app is not None:
+                            app.delete_design(branch_name, fallback_design=source_design)
+                        elif app is not None and getattr(app, "odesign", None) is not None:
+                            app.odesign.Undo()
+                raise RuntimeError(f"AEDT live validation failed: {val_res}")
+        out = {
+            "ok": True,
+            "project": proj_name,
+            "design": design_name,
+            "source_design": source_design,
+            "branch_name": branch_name,
+            "cellview": ctx["cellview"],
+            "program_result": prog_res,
+            "validation_result": val_res,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+        }
+    open(res_path, "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False))
+finally:
+    with contextlib.suppress(Exception):
+        desktop.release_desktop(close_projects=False, close_desktop=False)
+"""
+        payload = {"version": version, **req_payload}
+        with tempfile.TemporaryDirectory(prefix="aedt-live-") as tmpdir:
+            tdir = Path(tmpdir)
+            req_file = tdir / "req.json"
+            res_file = tdir / "res.json"
+            req_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-c", runner, str(req_file), str(res_file)],
+                cwd=tempfile.gettempdir(),
+                env=env,
+                timeout=max(5, wait_sec),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not res_file.is_file():
+                err_tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
+                action_name = req_payload.get("action", "inspect")
+                raise RuntimeError(f"AEDT {action_name} failed (rc={proc.returncode}): {err_tail}")
+            return json.loads(res_file.read_text(encoding="utf-8"))
+
+    def _execute_vnext_inspect(
+        self,
+        *,
+        request,
+        code: str,
+        summary: str,
+        patch_id: str,
+        workspace: Any,
+        cellview: str,
+    ) -> dict[str, Any]:
+        staged_batch = request.payload.get("staged_batch")
+        groups = (
+            list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        )
+        wait_sec = int(request.payload.get("wait_seconds") or 60)
+        out = self._aedt_live_subprocess(
+            request=request,
+            req_payload={
+                "action": "inspect",
+                "workspace": workspace,
+                "cellview": cellview,
+                "staged_batch": staged_batch,
+                "groups": groups,
+                "code": code,
+            },
+            wait_sec=wait_sec,
+        )
+        return {
+            "status": "passed",
+            "state": "passed",
+            "mode": "inspect",
+            "patch_id": patch_id,
+            "workspace": workspace,
+            "cellview": out.get("cellview") or cellview,
+            "diff_summary": summary,
+            "rollback_mode": "none",
+            "rollback_ready": False,
+            "program_result": out.get("program_result"),
+        }
+
+    def _execute_vnext_live_patch(
+        self,
+        *,
+        request,
+        code: str,
+        validate_code: Any,
+        summary: str,
+        patch_id: str,
+        workspace: Any,
+        cellview: str,
+        branch_name: str | None,
+    ) -> dict[str, Any]:
+        staged_batch = request.payload.get("staged_batch")
+        groups = (
+            list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+        )
+        wait_sec = int(request.payload.get("wait_seconds") or 60)
+        out = self._aedt_live_subprocess(
+            request=request,
+            req_payload={
+                "action": "live_patch",
+                "workspace": workspace,
+                "cellview": cellview,
+                "branch_name": branch_name,
+                "staged_batch": staged_batch,
+                "groups": groups,
+                "code": code,
+                "validate_code": validate_code,
+            },
+            wait_sec=wait_sec,
+        )
+        rb_mode = "delete_branch" if branch_name else "aedt_undo"
+        rb_scope = "atomic_branch" if branch_name else "single_undo_step"
+        rb_warning = (
+            None
+            if branch_name
+            else (
+                "AEDT Revert invokes odesign.Undo() once (exact for single-step variable edits; "
+                "for multi-step geometry edits use branch_design for atomic rollback)."
+            )
+        )
+        patches = self._load_vnext_patches()
+        patches[patch_id] = {
+            "project": out.get("project") or "",
+            "design": out.get("design") or "",
+            "source_design": out.get("source_design") or "",
+            "branch_name": out.get("branch_name"),
+            "cellview": out.get("cellview") or cellview,
+            "rollback_mode": rb_mode,
+            "rollback_scope": rb_scope,
+        }
+        self._save_vnext_patches(patches)
+        self._invalidate_vnext_manifest_cache()
+        return {
+            "status": "passed",
+            "state": "passed",
+            "mode": "live_patch",
+            "patch_id": patch_id,
+            "workspace": workspace,
+            "cellview": out.get("cellview") or cellview,
+            "diff_summary": summary,
+            "rollback_mode": rb_mode,
+            "rollback_scope": rb_scope,
+            **({"rollback_warning": rb_warning} if rb_warning else {}),
+            "rollback_ready": True,
+            "program_result": out.get("program_result"),
+            "validation_result": out.get("validation_result"),
+            "elapsed_ms": out.get("elapsed_ms"),
+        }
+
+    def _execute_vnext_run(self, request, context=None):
+        mode = str(request.payload.get("mode") or "")
+        code = str(request.payload.get("code") or "")
+        validate_code = request.payload.get("validate_code")
+        summary = str(request.payload.get("summary") or request.purpose)
+        patch_id = str(request.payload.get("patch_id") or f"vnext-{request.run_id[-12:]}")
+        workspace = request.payload.get("workspace")
+        cellview = str(request.payload.get("cellview") or "").strip()
+        branch_name = str(request.payload.get("branch_name") or "").strip() or None
+
+        if mode == "inspect":
+            return self._execute_vnext_inspect(
+                request=request,
+                code=code,
+                summary=summary,
+                patch_id=patch_id,
+                workspace=workspace,
+                cellview=cellview,
+            )
+
+        if mode == "live_patch":
+            return self._execute_vnext_live_patch(
+                request=request,
+                code=code,
+                validate_code=validate_code,
+                summary=summary,
+                patch_id=patch_id,
+                workspace=workspace,
+                cellview=cellview,
+                branch_name=branch_name,
+            )
+
+        if mode == "copy_solve":
+            if not workspace:
+                raise ValueError(
+                    "AnsysEM copy_solve requires a workspace/project path (.aedt or .aedb)"
+                )
+            source = Path(str(workspace)).expanduser().resolve()
+            inst = select_installation(request.target.get("version"))
+            version = str(inst.version)
+            is_edb = source.suffix.lower() == ".aedb"
+            if is_edb:
+                runtime_name = "ansys.pyedb"
+                exec_mode = "offline"
+                resource_kind = "edb-database"
+                output_path = source.parent / f"{source.stem}_{patch_id}.aedb"
+                from .native_program import _fingerprint
+
+                src_fp = _fingerprint(source, resource_kind)
+                selectors = {"version": version}
+            else:
+                runtime_name = "ansys.pyaedt.hfss3dlayout"
+                exec_mode = "background"
+                resource_kind = "aedt-project"
+                output_path = source.parent / f"{source.stem}_{patch_id}.aedt"
+                from .project_bundle import bundle_content_sha256
+
+                src_fp = bundle_content_sha256(source)
+                design_name = (
+                    cellview.split(":", 1)[-1]
+                    if ":" in cellview
+                    else (cellview or _infer_aedt_design_name(source) or "HFSS3DLayout1")
+                )
+                selectors = {"version": version, "design": design_name}
+
+            artifact_output = source.parent / f"{source.stem}_{patch_id}_artifacts"
+            val_source = (
+                str(validate_code)
+                if isinstance(validate_code, str) and validate_code.strip()
+                else "def validate(api, context):\n    return {'status': 'passed'}\n"
+            )
+            plan = {
+                "schema_version": "eda.native-program/v1",
+                "runtime": runtime_name,
+                "mode": exec_mode,
+                "effect": "mutate",
+                "program": {"language": "python", "source": code},
+                "scope": {
+                    "resource_kind": resource_kind,
+                    "selectors": selectors,
+                    "read_paths": [str(source)],
+                    "write_paths": [str(output_path), str(artifact_output)],
+                    "artifacts": ["summary.json"],
+                },
+                "transaction": {
+                    "strategy": "adapter_staging",
+                    "source_fingerprints": {str(source): src_fp},
+                    "fresh_reopen": True,
+                    "promotion": "on_validation",
+                },
+                "validation": {
+                    "program": {"language": "python", "source": val_source},
+                    "required_artifacts": ["summary.json"],
+                },
+                "limits": {
+                    "timeout_seconds": max(
+                        30,
+                        min(
+                            86400,
+                            int(request.payload.get("max_runtime_seconds") or 3600),
+                        ),
+                    ),
+                    "stall_timeout_seconds": (
+                        900
+                        if request.payload.get("stall_timeout_seconds") is None
+                        else max(0, min(86400, int(request.payload["stall_timeout_seconds"])))
+                    ),
+                    "max_output_bytes": 1048576,
+                },
+            }
+            result = execute_native_program(
+                plan,
+                redact_paths=False,
+                admission=context.admission if context is not None else None,
+            )
+            promoted_art = str(result.get("artifact_root") or artifact_output)
+            return {
+                "status": "passed",
+                "state": "passed",
+                "patch_id": patch_id,
+                "workspace": str(output_path),
+                "output_workspace": str(output_path),
+                "artifact_root": promoted_art,
+                "diff_summary": summary,
+                "rollback_mode": "none",
+                "rollback_ready": False,
+                "program_result": result.get("program_result"),
+                "validation_result": result.get("validation_result"),
+                "metrics": (result.get("validation_result") or {}).get("metrics")
+                or (result.get("program_result") or {}).get("metrics"),
+                "evidence_paths": [str(output_path), promoted_art],
+            }
+
+        raise ValueError(f"Unsupported AnsysEM vnext.run mode: {mode!r}")
+
+    def _execute_vnext_rollback(self, request, context=None):
+        del context
+        patch_id = str(request.payload.get("patch_id") or "").strip()
+        patches = self._load_vnext_patches()
+        record = patches.get(patch_id)
+        if not record:
+            pid_label = patch_id or request.payload.get("job_id")
+            raise ValueError(f"AnsysEM patch {pid_label!r} has no recorded live rollback state.")
+        out = self._aedt_live_subprocess(
+            request=request,
+            req_payload={
+                "action": "rollback",
+                "rollback_mode": record["rollback_mode"],
+                "cellview": record.get("cellview") or "",
+                "branch_name": record.get("branch_name"),
+                "source_design": record.get("source_design") or "",
+            },
+            wait_sec=60,
+        )
+        patches.pop(patch_id, None)
+        self._save_vnext_patches(patches)
+        self._invalidate_vnext_manifest_cache()
+        return {
+            "status": "passed",
+            "rolled_back": bool(out.get("rolled_back", True)),
+            "patch_id": patch_id,
+            "rollback_mode": out.get("rollback_mode") or record["rollback_mode"],
+            "elapsed_ms": out.get("elapsed_ms", 0.0),
+        }
+
+    def _execute_vnext_job_status(self, request, context=None):
+        del context
+        imports = _runtime_imports()
+        store = imports["JobStore"](default_jobs_path())
+        store.recover_orphans()
+        job_id = str(request.payload["job_id"])
+        job = store.get(job_id)
+        latest_progress = None
+        for ev in reversed(store.events(job_id)):
+            detail = ev.get("detail") or {}
+            if detail.get("event") == "job.progress" and isinstance(detail.get("progress"), dict):
+                latest_progress = detail["progress"]
+                break
+        elapsed_seconds = None
+        try:
+            started_dt = datetime.fromisoformat(str(job["created_at"]))
+            end_dt = (
+                datetime.fromisoformat(str(job["updated_at"]))
+                if job["state"] in {"passed", "failed", "cancelled", "uncertain", "orphaned"}
+                else datetime.now(timezone.utc)
+            )
+            elapsed_seconds = round(max(0.0, (end_dt - started_dt).total_seconds()), 1)
+        except Exception:
+            elapsed_seconds = None
+        result_envelope = job.get("result") or {}
+        inner_data = ((result_envelope.get("result") or {}).get("data")) or {}
+        if isinstance(inner_data.get("bridge"), dict):
+            inner_data = inner_data["bridge"]
+        return {
+            "status": "passed",
+            "job_id": job["job_id"],
+            "state": job["state"],
+            "diff_summary": inner_data.get("diff_summary"),
+            "progress": latest_progress,
+            "elapsed_seconds": elapsed_seconds,
+            "metrics": inner_data.get("metrics"),
+            "artifacts": (result_envelope.get("result") or {}).get("artifacts", []),
+            "evidence_paths": inner_data.get("evidence_paths") or [],
+            **(
+                {"output_workspace": inner_data["output_workspace"]}
+                if inner_data.get("output_workspace")
+                else {}
+            ),
+            **(
+                {"artifact_root": inner_data["artifact_root"]}
+                if inner_data.get("artifact_root")
+                else {}
+            ),
+            "program_result": inner_data.get("program_result"),
+            "validation_result": inner_data.get("validation_result"),
+            "rollback_mode": inner_data.get("rollback_mode", "none"),
+            "rollback_ready": bool(inner_data.get("rollback_ready", False)),
+            "error": result_envelope.get("error"),
+        }
+
 
 def build_runtime(ledger_path: str | Path):
     imports = _runtime_imports()
@@ -1108,6 +2029,11 @@ class DurableAnsysService(DurableService):
         return self._with_default_profile(self._resolve_context(request))
 
     def should_detach(self, request):
+        if request.operation == "vnext.run" and str((request.payload or {}).get("mode") or "") in {
+            "inspect",
+            "live_patch",
+        }:
+            return False
         return not (
             request.operation
             in {
@@ -1115,6 +2041,10 @@ class DurableAnsysService(DurableService):
                 "runtime.run_receipt",
                 "design.live_patch",
                 "design.live_finalize",
+                "vnext.context",
+                "vnext.inspect",
+                "vnext.rollback",
+                "vnext.job_status",
             }
             or request.operation.startswith(("docs.", "experience."))
         )

@@ -38,13 +38,30 @@ def _instance_id(root: Path, version: str | None) -> str:
     return f"aedt-{version_part}-{digest}"
 
 
+def _version_from_root(root: Path) -> str | None:
+    match = re.search(r"[/\\]v(\d{3})(?:[/\\]|$)", str(root), re.IGNORECASE)
+    if not match:
+        return None
+    digits = match.group(1)
+    return f"20{digits[:2]}.{int(digits[2])}"
+
+
 def _from_environment(environ: dict[str, str]) -> Iterable[Installation]:
     for key, value in sorted(environ.items()):
         if not ROOT_PATTERN.match(key) or not value:
             continue
         root = Path(value).expanduser().resolve()
         executable = _executable(root)
-        version = _version_from_key(key)
+        if key.upper().startswith("AWP_ROOT") and executable is None:
+            nested = root / "AnsysEM"
+            nested_exe = _executable(nested)
+            if nested_exe is not None:
+                root = nested.resolve()
+                executable = nested_exe
+            else:
+                # Bare Ansys Workbench root without AnsysEM executable is not an AEDT install.
+                continue
+        version = _version_from_key(key) or _version_from_root(root)
         yield Installation(
             instance_id=_instance_id(root, version),
             root=str(root),
@@ -88,15 +105,48 @@ def discover_installations(environ: dict[str, str] | None = None) -> list[Instal
 def select_installation(instance_id: str | None = None) -> Installation:
     records = discover_installations()
     config = load_config()
-    selected_id = instance_id or config.get("default_instance")
+    if instance_id:
+        matches = [item for item in records if item.instance_id == instance_id]
+        if len(matches) == 1:
+            return matches[0]
+        version_matches = [item for item in records if item.version == instance_id]
+        if len(version_matches) == 1:
+            return version_matches[0]
+        raise ValueError(f"Configured AEDT instance is unavailable: {instance_id}")
+
+    # Explicit per-connection ANSYSEM_AGENT_ROOT locks the exact version deterministically
+    # even on multi-version hosts or fresh machines without prior `ansysem-agent setup`.
+    explicit_root = os.environ.get("ANSYSEM_AGENT_ROOT", "").strip()
+    if explicit_root:
+        root_path = Path(explicit_root).expanduser().resolve()
+        if root_path.is_dir():
+            norm = str(root_path).casefold()
+            for item in records:
+                if str(Path(item.root).resolve()).casefold() == norm:
+                    return item
+            executable = _executable(root_path)
+            version = _version_from_root(root_path)
+            return Installation(
+                instance_id=_instance_id(root_path, version),
+                root=str(root_path),
+                version=version,
+                executable=str(executable) if executable else None,
+                source="environment:ANSYSEM_AGENT_ROOT",
+                docs_root=os.environ.get("ANSYSEM_DOC_ROOT"),
+            )
+
+    selected_id = config.get("default_instance")
     if selected_id:
         matches = [item for item in records if item.instance_id == selected_id]
         if len(matches) == 1:
             return matches[0]
         raise ValueError(f"Configured AEDT instance is unavailable: {selected_id}")
-    if len(records) == 1:
-        return records[0]
-    if not records:
+
+    with_exe = [item for item in records if item.executable]
+    pool = with_exe or records
+    if len(pool) == 1:
+        return pool[0]
+    if not pool:
         raise ValueError(
             "No AEDT installations discovered; run ansysem-agent setup with an explicit root."
         )

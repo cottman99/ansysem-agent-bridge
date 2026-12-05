@@ -5,6 +5,16 @@ description: Operate exact Ansys Electronics Desktop or EDB targets through offi
 
 # AnsysEM Agent Bridge
 
+## vNext MCP Short-Circuit
+
+If your active toolset already exposes `eda_context`, `eda_docs`, `eda_inspect`,
+`eda_run`, and `eda_job`, use those vNext MCP tools directly and **stop reading
+the legacy `eda.submit` CLI guide below** (do not shell out to CLI workers).
+In `copy_solve`, use `context["helpers"].configure_discrete_sweep(...)` and
+`context["helpers"].solve_and_extract_sparams(...)` so sweeps, multi-core solve,
+real/imag matrix indexing, `sparams.json`, and Touchstone `.sNp` promote cleanly
+to the job's `artifact_root` (`summary.json`) for fast readback.
+
 Use `docs.symbol` with `sdk=pyaedt` or `sdk=pyedb` to inspect installed source
 signatures and docstrings without importing modules or evaluating getters.
 

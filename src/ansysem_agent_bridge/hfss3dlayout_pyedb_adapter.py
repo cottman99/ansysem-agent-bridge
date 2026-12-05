@@ -71,7 +71,7 @@ def _close(actual: Any, expected: Any, tolerance: float = 1e-3) -> bool:
                 for left, right in zip(actual, expected, strict=True)
             )
         )
-    if isinstance(expected, (int, float)):
+    if isinstance(expected, int | float):
         return abs(float(actual) - float(expected)) <= tolerance
     return str(actual).casefold() == str(expected).casefold()
 

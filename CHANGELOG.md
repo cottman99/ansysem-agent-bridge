@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0a1 - 2026-12-04
+
+- Add vNext `inspect`, `live_patch` (with `aedt_undo` and atomic `branch_name` rollback), and detached `copy_solve` execution with solver progress tracking.
+- Expose TTL-cached live AEDT `design_manifest` inspection (setups, sweeps, excitations, variables) in `eda.context` and index `helpers.py` inside `sdk_docs`.
+- Update the pre-warmed GTK3/Tk `popover_daemon` and `StageSelectionforAgent` add-in to emit immutable `[@eda:Sn ...]` handles and explicit `single` / `batch` / `none` (`Enter` / `Ctrl+Enter` / `+ Stage`) copy intents.
+- Require `eda-bridge-runtime>=0.3.0a1,<0.4`; upgrade Runtime and Bridge packages together.
+
 ## 0.3.0a3 - 2026-10-24
 
 - Select multiple project-tree items and copy their complete paths in one plaintext Context.

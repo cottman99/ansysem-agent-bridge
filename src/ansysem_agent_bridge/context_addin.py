@@ -1,4 +1,5 @@
 """Install and reconcile AEDT context menus and Automation-tab actions."""
+# ruff: noqa: E501
 
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ PANEL = "Panel_PyAEDT_Installer"
 LEGACY_PANEL = "Panel_EDA_Agent"
 LEGACY_SHARED_PANEL = "Panel_PyAEDT_Extensions"
 TOOLS = {
+    "Stage Selection for Agent": "stage_agent_selection.py",
     "Use Current Design with Agent": "use_current_design.py",
     "Copy Agent Context": "copy_agent_context.py",
     "Agent Connection Status": "agent_connection_status.py",
@@ -53,6 +55,8 @@ def _signature() -> dict[str, Any]:
         Path(__file__),
         Path(__file__).with_name("aedt_context_tool.py"),
         Path(__file__).with_name("clipboard_owner.py"),
+        Path(__file__).with_name("popover_daemon.py"),
+        Path(__file__).with_name("grpc_selection_helper.py"),
         Path(__file__).with_name("profiles.py"),
         Path(__file__).with_name("context_menu.py"),
     ]
@@ -114,6 +118,88 @@ def _live_personal_lib(desktop: Any) -> Path:
 
 def _assets_root() -> Path:
     return Path(__file__).parent / "aedt_addin_assets"
+
+
+def _fast_stage_launcher_source(*, bridge_python: str) -> str:
+    """Direct IronPython launcher (~15-25 ms): skips PyAEDT & extension_error_handler."""
+    return (
+        "# Fast millisecond-latency Stage Selection launcher (Plan 2 + Plan 4).\n"
+        "# Runs directly inside AEDT IronPython: zero PyAEDT import, zero gRPC reconnect.\n"
+        "import json\n"
+        "import os\n"
+        "import socket\n"
+        "import time\n"
+        "\n"
+        "_BRIDGE_PYTHON = " + repr(bridge_python) + "\n"
+        "\n"
+        "def _agent_home():\n"
+        "    h = os.environ.get('ANSYSEM_AGENT_HOME')\n"
+        "    if h:\n"
+        "        return os.path.expanduser(h)\n"
+        "    return os.path.join(os.path.expanduser('~'), '.ansysem-agent')\n"
+        "\n"
+        "def _state_path():\n"
+        "    disp = (os.environ.get('DISPLAY') or 'default').strip()\n"
+        "    safe = ''.join(c if (c.isalnum() or c in ('-', '_')) else '_' for c in disp)\n"
+        "    return os.path.join(_agent_home(), 'runtime', 'popover-daemon-' + safe + '.json')\n"
+        "\n"
+        "def _send_to_daemon(state_file, identity):\n"
+        "    if not os.path.isfile(state_file):\n"
+        "        return False\n"
+        "    try:\n"
+        "        with open(state_file, 'r') as fh:\n"
+        "            info = json.load(fh)\n"
+        "        s = socket.create_connection((str(info['host']), int(info['port'])), 0.4)\n"
+        "        try:\n"
+        "            msg = json.dumps({'token': info['token'], 'cmd': 'show', 'identity': identity}) + '\\n'\n"
+        "            s.sendall(msg.encode('utf-8'))\n"
+        "            data = s.recv(4096)\n"
+        "            resp = json.loads(data.decode('utf-8')) if data else {}\n"
+        "            return bool(resp.get('ok'))\n"
+        "        finally:\n"
+        "            s.close()\n"
+        "    except Exception:\n"
+        "        return False\n"
+        "\n"
+        "def _spawn_daemon(daemon_script):\n"
+        "    if os.name == 'posix':\n"
+        "        import subprocessdotnet as subprocess\n"
+        "        py_bin = '/usr/bin/python3' if os.path.isfile('/usr/bin/python3') else _BRIDGE_PYTHON\n"
+        "    else:\n"
+        "        import subprocess\n"
+        "        py_bin = _BRIDGE_PYTHON\n"
+        "    env = dict(os.environ)\n"
+        "    if os.name == 'posix':\n"
+        "        env.pop('LD_LIBRARY_PATH', None)\n"
+        "    cmd = [py_bin, daemon_script, '--grpc-python', _BRIDGE_PYTHON]\n"
+        "    subprocess.Popen(cmd, env=env)\n"
+        "\n"
+        "def _run_fast_stage():\n"
+        "    base = os.path.join(oDesktop.GetPersonalLibDirectory(), 'Toolkits', 'Project', 'StageSelectionforAgent', 'Lib')\n"
+        "    ns_file = os.path.join(base, 'native_selection.py')\n"
+        "    ns = {'__name__': 'eda_agent_native_selection'}\n"
+        "    with open(ns_file, 'r') as fh:\n"
+        "        exec(compile(fh.read(), ns_file, 'exec'), ns)\n"
+        "    identity = ns['capture'](oDesktop, 'auto')\n"
+        "    st_path = _state_path()\n"
+        "    if _send_to_daemon(st_path, identity):\n"
+        "        return\n"
+        "    _spawn_daemon(os.path.join(base, 'popover_daemon.py'))\n"
+        "    deadline = time.time() + 3.0\n"
+        "    while time.time() < deadline:\n"
+        "        time.sleep(0.06)\n"
+        "        if _send_to_daemon(st_path, identity):\n"
+        "            return\n"
+        "    oDesktop.AddMessage('', '', 1, 'EDA Agent popover daemon did not respond in time.')\n"
+        "\n"
+        "try:\n"
+        "    _run_fast_stage()\n"
+        "except Exception as _exc:\n"
+        "    try:\n"
+        "        oDesktop.AddMessage('', '', 2, 'EDA Agent Stage error: ' + str(_exc))\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
 
 
 def _pyaedt_icon() -> Path:
@@ -194,6 +280,17 @@ def install(
     shutil.copy2(
         _assets_root() / "native_selection.py",
         project / TOOL_DIRECTORIES["Copy Agent Context"] / "Lib" / "native_selection.py",
+    )
+    # Replace PyAEDT's slow extension_error_handler wrapper on Stage Selection with
+    # our direct in-process IronPython -> pre-warmed popover daemon launcher (~15-25 ms).
+    stage_dir = project / TOOL_DIRECTORIES["Stage Selection for Agent"]
+    stage_lib = stage_dir / "Lib"
+    stage_lib.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(_assets_root() / "native_selection.py", stage_lib / "native_selection.py")
+    shutil.copy2(Path(__file__).with_name("popover_daemon.py"), stage_lib / "popover_daemon.py")
+    (stage_dir / "run_pyaedt_toolkit_script.py").write_text(
+        _fast_stage_launcher_source(bridge_python=os.path.abspath(sys.executable)),
+        encoding="utf-8",
     )
     from . import context_menu
 

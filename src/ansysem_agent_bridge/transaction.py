@@ -149,7 +149,7 @@ def validate_operation_plan(plan: dict[str, Any]) -> None:
                 allowed={"layer", "net", "depth_um"},
                 label="reference_patch",
             )
-            if not isinstance(reference["depth_um"], (int, float)) or reference["depth_um"] <= 0:
+            if not isinstance(reference["depth_um"], int | float) or reference["depth_um"] <= 0:
                 raise ValueError("reference_patch depth_um must be positive.")
             settings = operation.get("settings", {})
             if not isinstance(settings, dict):
@@ -294,7 +294,7 @@ def _validate_apd_profile(operation: dict[str, Any]) -> None:
     )
     if operation["direction"] not in {"forward", "reverse"}:
         raise ValueError("APD direction must be forward or reverse.")
-    if not isinstance(operation["diameter_um"], (int, float)) or operation["diameter_um"] <= 0:
+    if not isinstance(operation["diameter_um"], int | float) or operation["diameter_um"] <= 0:
         raise ValueError("APD diameter_um must be positive.")
     if not isinstance(operation["segments"], list) or not operation["segments"]:
         raise ValueError("APD segments must be a non-empty list.")
@@ -311,7 +311,7 @@ def _validate_apd_profile(operation: dict[str, Any]) -> None:
         if segment["horizontal_mode"] not in modes or segment["vertical_mode"] not in modes:
             raise ValueError("Unsupported APD segment mode.")
         if not all(
-            isinstance(segment[key], (int, float)) for key in ("horizontal_value", "vertical_value")
+            isinstance(segment[key], int | float) for key in ("horizontal_value", "vertical_value")
         ):
             raise ValueError("APD segment values must be numeric.")
 
@@ -320,7 +320,7 @@ def _validate_xy(value: Any, label: str) -> None:
     if (
         not isinstance(value, list)
         or len(value) != 2
-        or not all(isinstance(item, (int, float)) for item in value)
+        or not all(isinstance(item, int | float) for item in value)
     ):
         raise ValueError(f"{label} must be a two-number list in micrometres.")
 

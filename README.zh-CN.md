@@ -12,9 +12,15 @@
 
 ![射频工程师从衬底叠层和端口出发，经过电磁求解得到 S 参数结果](docs/assets/readme/ansysem-engineer-workflow-v3.png)
 
+## vNext 新特性（`0.4.0a1`）
+
+- **预热“指哪打哪”热键弹窗（`[@eda:Sn ...]`）**：GTK3/Tk 守护弹窗与 `StageSelectionforAgent` 工具项支持 `Enter` 复制本条 / `+ 暂存` / `Ctrl+Enter` 整批复制，直接贴入 **DeepSeek Harness**、**Codex**、**Antigravity** 与 **Pi**。
+- **vNext 执行、遥测与工程清单**：支持只读 `inspect`（含缓存的实时 AEDT `design_manifest` 与 `helpers.py` 符号检索）、可撤回 `live_patch`（`aedt_undo` 与 `branch_name` 原子回滚）及带求解进度监控的隔离 `copy_solve` 仿真。
+- 依赖 `eda-bridge-runtime>=0.3.0a1,<0.4`。
+
 ## 统一使用现场 AEDT、后台 AEDT 和离线 PyEDB
 
-AnsysEM Bridge 0.3.0a1 将 SDK 选择与执行模式分开。Windows/Linux 均完成 AEDT 2mm 和 PyEDB 3mm 变量的保存重开验证，现场 AEDT 会话读回 4mm；Windows 配置环境启动也已验证协议连接。
+AnsysEM Bridge 0.4.0a1 将 SDK 选择与执行模式分开。Windows/Linux 均完成 AEDT 2mm 和 PyEDB 3mm 变量的保存重开验证，现场 AEDT 会话读回 4mm；Windows 配置环境启动也已验证协议连接。
 
 [10 月版本验收](https://github.com/cottman99/eda-bridge-runtime/blob/v0.2.0a1/docs/VALIDATION_2026-10-23_NATIVE_CORE.md) · [执行方式与迁移](docs/NATIVE_EXECUTION.md)。下方电路、求解和耗时示例保留各自标注日期的历史验收结果。
 
