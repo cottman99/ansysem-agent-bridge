@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,12 @@ from typing import Any
 from .config import agent_home, load_config
 
 CONTEXT_REF_SCHEMA = "eda.context-ref/v1"
+DEFAULT_MCP_SERVER_NAME = "eda-bridge-runtime"
+DEFAULT_COPY_LINK_FORMAT = "mcp-resource"
+VALID_COPY_LINK_FORMATS: tuple[str, ...] = ("mcp-resource", "eda", "at")
 CONTEXT_ID_RE = re.compile(r"^[a-z0-9]{6,16}$")
+_MCP_RESOURCE_URI_RE = re.compile(r"\bmcp-resource://([^/\s)]+)/([^\s)?]+)(?:\?[^\s)]*)?")
+_EDA_URI_RE = re.compile(r"\beda://c/([a-z0-9]{6,16})\b")
 CONTEXT_RETENTION_KEEP = 200
 CONTEXT_RETENTION_PRUNE_THRESHOLD = 220
 _VALID_SCOPES = frozenset({"selection", "design", "workspace", "project", "branch", "dds"})
@@ -36,10 +42,55 @@ def contexts_dir(*, ensure: bool = False) -> Path:
     return path
 
 
+def format_copy_link(
+    context_id: str,
+    label: str,
+    *,
+    fmt: str | None = None,
+    server_name: str | None = None,
+) -> str:
+    """Format a captured context link for clipboard copy across native Agent clients.
+
+    - ``mcp-resource`` (default): ``[label](mcp-resource://<server>/eda%3A%2F%2Fc%2F<id>)``
+    - ``eda``: ``[label](eda://c/<id>)``
+    - ``at``: ``@<server>:eda://c/<id>``
+    """
+    cid = str(context_id or "").strip().lower()
+    if not CONTEXT_ID_RE.fullmatch(cid):
+        raise ValueError(f"Invalid context reference id: {context_id!r}")
+    clean_label = _sanitize_label(label) or "AEDT"
+    eff_fmt = (
+        (fmt or os.environ.get("EDA_COPY_LINK_FORMAT") or DEFAULT_COPY_LINK_FORMAT).strip().lower()
+    )
+    if eff_fmt not in VALID_COPY_LINK_FORMATS:
+        eff_fmt = DEFAULT_COPY_LINK_FORMAT
+    eff_server = (
+        server_name or os.environ.get("EDA_MCP_SERVER_NAME") or DEFAULT_MCP_SERVER_NAME
+    ).strip() or DEFAULT_MCP_SERVER_NAME
+    uri = f"eda://c/{cid}"
+    if eff_fmt == "eda":
+        return f"[{clean_label}]({uri})"
+    if eff_fmt == "at":
+        return f"@{eff_server}:{uri}"
+    encoded_server = urllib.parse.quote(eff_server, safe="")
+    encoded_uri = urllib.parse.quote(uri, safe="")
+    return f"[{clean_label}](mcp-resource://{encoded_server}/{encoded_uri})"
+
+
 def normalize_context_id(raw: str) -> str | None:
     text = str(raw or "").strip()
-    if text.startswith("eda://c/"):
-        text = text[len("eda://c/") :]
+    if not text:
+        return None
+    mcp_match = _MCP_RESOURCE_URI_RE.search(text)
+    if mcp_match is not None:
+        inner = urllib.parse.unquote(mcp_match.group(2)).strip()
+        if inner.startswith("eda://c/"):
+            cid = inner[len("eda://c/") :].strip().lower()
+            if CONTEXT_ID_RE.fullmatch(cid):
+                return cid
+    uri_match = _EDA_URI_RE.search(text)
+    if uri_match is not None:
+        return uri_match.group(1)
     return text if CONTEXT_ID_RE.fullmatch(text) else None
 
 
@@ -472,11 +523,11 @@ def capture_context(
     scope: str = "auto",
     host_tag: str | None = None,
 ) -> dict[str, Any]:
-    """Capture active AEDT selection/design/branch, save context-ref/v1, and copy markdown."""
+    """Capture active AEDT selection/design/branch, save context-ref/v1, and copy link."""
     identity = _desktop_identity(scope=scope)
     record = store_context(identity, host_tag=host_tag)
     if copy_to_clipboard:
-        _copy_text(record["markdown"])
+        _copy_text(format_copy_link(record["id"], record["label"]))
     return record
 
 
@@ -524,7 +575,7 @@ def main(action: str = "copy") -> dict[str, Any]:
     if action != "copy":
         raise ValueError(f"unsupported context action: {action}")
     record = capture_context()
-    print(record["markdown"])
+    print(format_copy_link(record["id"], record["label"]))
     return record
 
 

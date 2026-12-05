@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0a2 - 2026-12-05
+
+- Emit native capsule-ready copy links by default from **`Copy for AI`** (`[HFSS@host · <Design> · <Selection>](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)`, configurable via `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at` and `EDA_MCP_SERVER_NAME`) while preserving canonical `eda.context-ref/v1` JSON (`uri: "eda://c/<id>"`).
+- Extend `normalize_context_id()` to parse `mcp-resource://<server>/eda%3A%2F%2Fc%2F<id>`, `@<server>:eda://c/<id>`, and Markdown links alongside `eda://c/<id>` and bare IDs.
+- Require `eda-bridge-runtime>=0.5.0a2,<0.6` for native Codex `openai/mentions`, live `eda://live/<connection>` resources, and real-time `notifications/resources/list_changed` push.
+
 ## 0.5.0a1 - 2026-12-05
 
 - Upgrade to Protocol v2 (`eda-bridge.protocol/v2`, `eda-runtime.handshake/v2`) with the 13 canonical bridge operations (`bridge.info`, `context.list`, `context.get`, `docs.status`, `docs.query`, `docs.get`, `docs.symbol`, `job.status`, `job.cancel`, `eda.inspect`, `eda.live_patch`, `eda.copy_solve`, `eda.rollback`) and flat response payloads.

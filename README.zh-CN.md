@@ -20,7 +20,7 @@
   <img src="docs/assets/readme/v05-dsh-inline-chips.png" alt="DeepSeek Harness 对话框中混用本地 Keysight ADS 与远程 SSH HFSS 原生行内胶囊" width="820">
 </p>
 
-**AnsysEM Agent Bridge（`v0.5.0a1`）** 是面向 **Ansys Electronics Desktop（AEDT）** 的开源 **MCP Python 自动化桥接器**，在 **Windows 与 Linux** 上全面支持**独立 3D HFSS（`.aedt`）**、**HFSS 3D Layout（`.aedt` + `.aedb`）**、**PyAEDT** 与 **PyEDB**。搭配 [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime)（`>=0.5.0a1,<0.6`，Protocol v2），将 **DeepSeek Harness**、**Claude Code**、**VS Code Copilot**、**Codex**、**Cursor** 与 **Antigravity** 严格绑定到捕获的 `(pid, port)` 精确 AEDT 实例，绝不把你的原始工程当成求解草稿本。
+**AnsysEM Agent Bridge（`v0.5.0a2`）** 是面向 **Ansys Electronics Desktop（AEDT）** 的开源 **MCP Python 自动化桥接器**，在 **Windows 与 Linux** 上全面支持**独立 3D HFSS（`.aedt`）**、**HFSS 3D Layout（`.aedt` + `.aedb`）**、**PyAEDT** 与 **PyEDB**。搭配 [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime)（`>=0.5.0a2,<0.6`，Protocol v2），将 **Codex Desktop App & VS Code**、**Claude Code**、**Gemini CLI**、**OpenCode**、**DeepSeek Harness**、**VS Code Chat**、**Antigravity** 与 **Cursor** 严格绑定到捕获的 `(pid, port)` 精确 AEDT 实例，绝不把你的原始工程当成求解草稿本。
 
 ---
 
@@ -35,11 +35,11 @@ flowchart LR
 
 - **IronPython 优先极速 `Copy for AI`（约 15–50 ms）**：点击时零 `ansys.aedt.core` 冷导入、零 `.aedb` 全量哈希（仅 stat `mtime`/`size` 修订校验）、零模态弹窗；右键 Project Manager 树 `/Item` 节点时直接捕获 `branch_items` 子项列表 JSON。
 - **单一 Automation 按钮 + 受保护右键菜单**：增量克隆 HFSS / HFSS 3D Layout `RightClickMenu.xml`，内置 AEDT **100 条自定义菜单上限守卫**，升级时自动剪除旧弹窗后台与多余旧按钮。
-- **全客户端通用与渐进增强**：在 **DeepSeek Harness** 中自动折叠为原生行内胶囊并置顶于 `@` 列表；在 **Claude Code / VS Code Copilot** 中通过标准 **MCP Resources**（`eda://c/{id}`、`eda://recent`、`eda://connections`）直接读取；在 **Codex / Cursor / Antigravity** 中通过 `eda.context` 自动解析。
+- **全客户端原生渐进增强**：默认复制原生胶囊友好链接 `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)`（可通过 `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at` 切换），在 **Codex Desktop App & Codex VS Code**（零客户端插件，`openai/mentions`）与 **DeepSeek Harness** 中均支持粘贴直接变原生胶囊与 `@` 实时检索，同时通过标准 **MCP Resources**（`eda://c/{id}`、`eda://live/{connection}`）与 `list_changed` 实时推送驱动 **Claude Code CLI**、**Gemini CLI**、**OpenCode CLI** 与 **VS Code Chat**。
 
 ---
 
-## 实景效果 Showcase（`v0.5.0a1`）
+## 实景效果 Showcase（`v0.5.0a2`）
 
 ### 原生 `@` 选择器与原生 AEDT 实拍成果
 
@@ -60,13 +60,13 @@ flowchart LR
 
 ---
 
-## 3 分钟快速上手（`v0.5.0a1`）
+## 3 分钟快速上手（`v0.5.0a2`）
 
 ### 场景 A — 本机单机模式（AI 客户端与 AEDT 在同一台电脑）
 
 ```console
-# 1. 连带依赖安装 ansysem-agent-bridge 与 eda-runtime（对齐 0.5.0a1）
-pipx install --include-deps "ansysem-agent-bridge==0.5.0a1"
+# 1. 连带依赖安装 ansysem-agent-bridge 与 eda-runtime（对齐 0.5.0a2）
+pipx install --include-deps "ansysem-agent-bridge==0.5.0a2"
 
 # 2. 显式绑定目标 AEDT 安装路径（绝不静默误选其他版本）
 ansysem-agent --pretty setup \
@@ -82,11 +82,11 @@ ansysem-agent --pretty doctor
 
 ### 场景 B — 笔记本 AI 客户端 + 远程 Linux AEDT 服务器（SSH）
 
-1. **在远程 Linux AEDT 服务器上**：执行 `pipx install "ansysem-agent-bridge==0.5.0a1"` 与 `ansysem-agent --pretty setup ...`（纯无头计算节点可加 `--skip-context-addin`）。
-2. **在本地笔记本上**：安装 `eda-bridge-runtime==0.5.0a1`，一条命令完成 SSH Worker Kernel 分发与注册：
+1. **在远程 Linux AEDT 服务器上**：执行 `pipx install "ansysem-agent-bridge==0.5.0a2"` 与 `ansysem-agent --pretty setup ...`（纯无头计算节点可加 `--skip-context-addin`）。
+2. **在本地笔记本上**：安装 `eda-bridge-runtime==0.5.0a2`，一条命令完成 SSH Worker Kernel 分发与注册：
 
 ```console
-python -m pip install "eda-bridge-runtime==0.5.0a1"
+python -m pip install "eda-bridge-runtime==0.5.0a2"
 eda-runtime connect --ssh user@aedt-server
 # 可选：启动本机 /ui 控制台、Streamable HTTP /mcp 及按需 SSH 剪贴板镜像
 eda-runtime serve --mirror-remote-clipboard
@@ -172,12 +172,12 @@ ansysem-agent --profile <profile> context-addin install --version <version> --po
 
 <details>
 <summary><strong>2. 没有 <code>.aedb</code> 的独立 3D HFSS <code>.aedt</code> 工程也支持 <code>copy_solve</code> 吗？</strong></summary>
-<p>支持。在 <code>v0.5.0a1</code> 中，独立 3D HFSS <code>.aedt</code>（<code>ansys.pyaedt.hfss</code>）、通用 AEDT（<code>ansys.pyaedt.desktop</code>）、HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code>（<code>ansys.pyaedt.hfss3dlayout</code>）与离线 <code>.aedb</code>（<code>ansys.pyedb</code>）均为一等公民。</p>
+<p>支持。在 <code>v0.5.0a2</code> 中，独立 3D HFSS <code>.aedt</code>（<code>ansys.pyaedt.hfss</code>）、通用 AEDT（<code>ansys.pyaedt.desktop</code>）、HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code>（<code>ansys.pyaedt.hfss3dlayout</code>）与离线 <code>.aedb</code>（<code>ansys.pyedb</code>）均为一等公民。</p>
 </details>
 
 <details>
 <summary><strong>3. 如何从 <code>v0.4.0a1</code> 干净升级？</strong></summary>
-<p>升级至 <code>ansysem-agent-bridge==0.5.0a1</code>（建议带 <code>--include-deps</code>）并重新执行 <code>ansysem-agent context-addin install --personal-lib &lt;路径&gt;</code>，安装器会自动剪除旧版弹窗后台与多余的 Automation 按钮。</p>
+<p>升级至 <code>ansysem-agent-bridge==0.5.0a2</code>（建议带 <code>--include-deps</code>）并重新执行 <code>ansysem-agent context-addin install --personal-lib &lt;路径&gt;</code>，安装器会自动剪除旧版弹窗后台与多余的 Automation 按钮。</p>
 </details>
 
 - **文档**：[AEDT 上下文指南（`Copy for AI`）](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [更新日志](CHANGELOG.md)

@@ -64,7 +64,22 @@ def test_fast_capture_never_imports_pyaedt_or_hashes_aedb(tmp_path: Path, monkey
     assert record["label"] == "HFSS@lab-gpu · HFSSDesign1 · Patch1,Feed1 +2"
     assert record["markdown"] == f"[{record['label']}]({record['uri']})"
     assert MARKDOWN_LINK_RE.fullmatch(record["markdown"])
-    assert copied == [record["markdown"]]
+    assert copied == [aedt_context_tool.format_copy_link(record["id"], record["label"])]
+    assert copied[0] == (
+        f"[{record['label']}](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F{record['id']})"
+    )
+    assert aedt_context_tool.normalize_context_id(copied[0]) == record["id"]
+    assert (
+        aedt_context_tool.normalize_context_id(f"@eda-bridge-runtime:eda://c/{record['id']}")
+        == record["id"]
+    )
+    assert (
+        aedt_context_tool.format_copy_link(record["id"], record["label"], fmt="eda")
+        == record["markdown"]
+    )
+    assert aedt_context_tool.format_copy_link(record["id"], record["label"], fmt="at") == (
+        f"@eda-bridge-runtime:eda://c/{record['id']}"
+    )
     assert record["revision"]["kind"] == "stat_revision"
     assert record["revision"]["value"].startswith("mtime:")
     assert record["session"] == {
