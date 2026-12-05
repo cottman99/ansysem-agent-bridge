@@ -19,6 +19,12 @@
 
 ![An RF engineer goes from substrate stackup and ports through an EM solve to an S-parameter result](docs/assets/readme/ansysem-engineer-workflow-v3.png)
 
+## What's New in vNext (`0.4.0a1`)
+
+- **Pre-warmed Point-and-Ask popover (`[@eda:Sn ...]`)**: GTK3/Tk `popover_daemon` and `StageSelectionforAgent` emit immutable `[@eda:Sn ...]` handles with `Enter` (`single`), `+ Stage` (`none`), and `Ctrl+Enter` (`batch`) across **DeepSeek Harness**, **Codex**, **Antigravity**, and **Pi**.
+- **vNext execution, telemetry & manifests**: Run read-only `inspect` (with TTL-cached live AEDT `design_manifest` and `helpers.py` SDK search), reversible `live_patch` (`aedt_undo` or `branch_name` rollback), or detached `copy_solve` HFSS/PyEDB solves with live solver progress tracking.
+- Requires `eda-bridge-runtime>=0.3.0a1,<0.4`.
+
 ## Use live AEDT, background AEDT and offline PyEDB through one path
 
 AnsysEM Bridge 0.3.0a1 separates SDK choice from execution mode. Windows and Linux acceptance saved and reopened a 2mm AEDT variable and a 3mm PyEDB variable; live AEDT read back 4mm in the bound session. Windows configured Python launches preserve the Runtime protocol pipes.
