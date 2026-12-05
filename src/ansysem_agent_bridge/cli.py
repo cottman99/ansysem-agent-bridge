@@ -11,18 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .capabilities import capability_map
 from .config import agent_home, load_config, remove_profile, upsert_instance, upsert_profile
 from .discovery import _instance_id, discover_installations, select_installation
 from .docs_backend import docs_status, get_doc, query_docs
 from .profiles import ensure_profile_process, parse_assignment, profile_status
-from .project_bundle import inspect_project_bundle
 from .skill_installer import install_skills, skill_status, uninstall_skills
-from .transaction import load_operation_plan
-from .workspace import (
-    load_workspace,
-    load_workspace_patch,
-)
 
 
 def _emit(payload: Any, *, pretty: bool) -> None:
@@ -197,91 +190,6 @@ def build_parser() -> argparse.ArgumentParser:
     profile_remove = profile_sub.add_parser("remove")
     profile_remove.add_argument("profile_id")
 
-    project = commands.add_parser("project")
-    project_sub = project.add_subparsers(dest="project_command", required=True)
-    inspect = project_sub.add_parser("inspect")
-    inspect.add_argument("--project", required=True)
-    inspect.add_argument("--redact-paths", action="store_true")
-
-    capabilities = commands.add_parser("capabilities")
-    capabilities.add_argument("--project")
-    capabilities.add_argument("--docs-root")
-    capabilities.add_argument("--display")
-
-    snapshot = commands.add_parser("runtime-snapshot")
-    snapshot.add_argument("--instance")
-    snapshot.add_argument("--version")
-    snapshot.add_argument("--project")
-    snapshot.add_argument("--design")
-    snapshot.add_argument("--editor")
-    snapshot.add_argument("--lane", default="host")
-    snapshot.add_argument("--display")
-    snapshot.add_argument("--docs-root")
-    snapshot.add_argument("--since-revision")
-    snapshot.add_argument("--redact-paths", action="store_true")
-    snapshot.add_argument("--live", action="store_true")
-    snapshot.add_argument("--port", type=int, default=0)
-    snapshot.add_argument("--reuse-existing", action="store_true")
-    snapshot.add_argument("--leave-open", action="store_true")
-    snapshot.add_argument("--validate", action="store_true")
-
-    layout = commands.add_parser("layout")
-    layout_sub = layout.add_subparsers(dest="layout_command", required=True)
-    export = layout_sub.add_parser("export-image")
-    export.add_argument("--project", required=True)
-    export.add_argument("--output", required=True)
-    export.add_argument("--version", required=True)
-    export.add_argument("--design")
-    export.add_argument("--port", type=int, default=0)
-    export.add_argument("--width", type=int, default=1600)
-    export.add_argument("--height", type=int, default=1000)
-    export.add_argument("--redact-paths", action="store_true")
-
-    model = commands.add_parser("model")
-    model_sub = model.add_subparsers(dest="model_command", required=True)
-    apply = model_sub.add_parser("apply")
-    apply.add_argument("--plan", required=True)
-    apply.add_argument("--redact-paths", action="store_true")
-
-    workspace = model_sub.add_parser("workspace")
-    workspace_sub = workspace.add_subparsers(dest="workspace_command", required=True)
-    workspace_begin = workspace_sub.add_parser("begin")
-    workspace_begin.add_argument("--source", required=True)
-    workspace_begin.add_argument("--workspace", required=True)
-    workspace_begin.add_argument(
-        "--adapter",
-        required=True,
-        choices=("hfss3dlayout.native/v1", "hfss3dlayout.pyedb-native/v1"),
-    )
-    workspace_begin.add_argument("--version", required=True)
-    workspace_begin.add_argument("--design", required=True)
-    workspace_begin.add_argument("--workspace-id")
-    workspace_begin.add_argument("--aedt-sha256")
-    workspace_begin.add_argument("--edb-definition-sha256")
-    workspace_begin.add_argument("--redact-paths", action="store_true")
-    workspace_status_parser = workspace_sub.add_parser("status")
-    workspace_status_parser.add_argument("--workspace", required=True)
-    workspace_status_parser.add_argument("--redact-paths", action="store_true")
-    workspace_reconcile = workspace_sub.add_parser("reconcile")
-    workspace_reconcile.add_argument("--workspace", required=True)
-    workspace_reconcile.add_argument("--plan", required=True)
-    workspace_reconcile.add_argument("--redact-paths", action="store_true")
-    workspace_rollback = workspace_sub.add_parser("rollback")
-    workspace_rollback.add_argument("--workspace", required=True)
-    workspace_rollback.add_argument("--expected-revision", required=True)
-    workspace_rollback.add_argument("--redact-paths", action="store_true")
-    workspace_abort = workspace_sub.add_parser("abort")
-    workspace_abort.add_argument("--workspace", required=True)
-    workspace_abort.add_argument("--expected-revision", required=True)
-    workspace_abort.add_argument("--redact-paths", action="store_true")
-    workspace_promote = workspace_sub.add_parser("promote")
-    workspace_promote.add_argument("--workspace", required=True)
-    workspace_promote.add_argument("--output", required=True)
-    workspace_promote.add_argument("--expected-revision", required=True)
-    workspace_promote.add_argument("--promotion-id")
-    workspace_promote.add_argument("--retain-candidate", action="store_true")
-    workspace_promote.add_argument("--redact-paths", action="store_true")
-
     docs = commands.add_parser("docs")
     docs_sub = docs.add_subparsers(dest="docs_command", required=True)
     symbol = docs_sub.add_parser("symbol")
@@ -318,11 +226,12 @@ def build_parser() -> argparse.ArgumentParser:
             item.add_argument("--force", action="store_true")
 
     runtime = commands.add_parser(
-        "runtime", help="Submit and observe durable AnsysEM jobs over local or SSH stdio."
+        "runtime", help="Serve Protocol v2 AnsysEM operations over local or SSH stdio."
     )
     runtime_sub = runtime.add_subparsers(dest="runtime_command", required=True)
     runtime_execute = runtime_sub.add_parser("execute")
     runtime_execute.add_argument("--request", type=Path, required=True)
+    runtime_execute.add_argument("--jobs", type=Path)
     runtime_execute.add_argument("--ledger", type=Path)
     runtime_serve = runtime_sub.add_parser("serve")
     runtime_serve.add_argument("--jobs", type=Path)
@@ -336,7 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
     runtime_events.add_argument("--after-cursor", type=int, default=0)
     runtime_worker = runtime_sub.add_parser("worker", help=argparse.SUPPRESS)
     runtime_worker.add_argument("--jobs", type=Path, required=True)
-    runtime_worker.add_argument("--ledger", type=Path, required=True)
+    runtime_worker.add_argument("--ledger", type=Path, required=False)
     runtime_worker.add_argument("--job-id", required=True)
 
     context_addin = commands.add_parser("context-addin")
@@ -353,29 +262,6 @@ def build_parser() -> argparse.ArgumentParser:
     context_refresh.add_argument("--port", required=True, type=int)
     context_refresh.add_argument("--process-id", required=True, type=int)
     return parser
-
-
-def _execute_cli(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Translate CLI arguments into the same request used by MCP and SSH."""
-    import uuid
-
-    from eda_bridge_runtime import RequestEnvelope
-
-    from .runtime_adapter import _OPERATIONS, build_runtime, default_ledger_path
-
-    mutates = _OPERATIONS[operation]["mutates"]
-    response = build_runtime(default_ledger_path()).execute(
-        RequestEnvelope(
-            purpose="Execute the requested AnsysEM CLI operation: " + operation,
-            target={"eda": "ansys-electronics-desktop"},
-            operation=operation,
-            payload={**payload, "mutating": mutates},
-            idempotency_key="cli-" + uuid.uuid4().hex if mutates else None,
-        )
-    )
-    if response.status != "passed":
-        return {"status": response.status, "error": response.error, "run_id": response.run_id}
-    return response.result["data"]["bridge"]
 
 
 def dispatch(args: argparse.Namespace) -> dict[str, Any]:
@@ -395,48 +281,48 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         if args.context_addin_command == "refresh":
             return refresh(version=args.version, port=args.port, process_id=args.process_id)
         return uninstall(args.personal_lib)
+
     if args.command == "runtime":
         from .runtime_adapter import (
+            DurableAnsysService,
+            RequestV2,
+            V2JobStore,
             default_jobs_path,
             default_ledger_path,
             run_worker,
             serve,
         )
 
-        if args.runtime_command == "execute":
-            from eda_bridge_runtime import RequestEnvelope
-
-            from .runtime_adapter import build_runtime
-
-            envelope = RequestEnvelope.from_dict(
-                json.loads(args.request.read_text(encoding="utf-8"))
-            )
-            return build_runtime(args.ledger or default_ledger_path()).execute(envelope).to_dict()
         jobs_path = args.jobs or default_jobs_path()
+        ledger_path = getattr(args, "ledger", None) or default_ledger_path()
+        if args.runtime_command == "execute":
+            envelope = RequestV2.from_dict(json.loads(args.request.read_text(encoding="utf-8")))
+            service = DurableAnsysService(jobs_path, ledger_path, profile_id=args.profile)
+            return service.handle(envelope).to_dict()
         if args.runtime_command == "serve":
             # main() redirects vendor chatter to stderr to protect the normal
             # one-document CLI contract. The framed Runtime protocol must keep
             # its dedicated real stdio channel instead of inheriting that redirect.
             serve(
                 jobs_path,
-                args.ledger or default_ledger_path(),
+                ledger_path,
                 sys.__stdin__,
                 sys.__stdout__,
                 profile_id=args.profile,
             )
             return {"status": "ready", "state": "stopped"}
         if args.runtime_command == "worker":
-            return run_worker(jobs_path, args.ledger, args.job_id).to_dict()
-        from eda_bridge_runtime import JobStore
-
-        store = JobStore(jobs_path)
+            return run_worker(jobs_path, ledger_path, args.job_id).to_dict()
+        store = V2JobStore(jobs_path)
         if args.runtime_command == "job-status":
+            store.recover_orphans()
             return {"status": "ready", "job": store.get(args.job_id)}
         return {
             "status": "ready",
             "job_id": args.job_id,
             "events": store.events(args.job_id, args.after_cursor),
         }
+
     if args.command == "doctor":
         if args.repair:
             from .context_addin import install, reconcile_configured
@@ -457,13 +343,16 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 reconcile_configured(args.profile)
         return _doctor(args.profile)
+
     if args.command == "setup":
         return _setup(args)
+
     if args.command == "instances":
         return {
             "status": "ready",
             "instances": [item.to_dict() for item in discover_installations()],
         }
+
     if args.command == "profiles":
         if args.profile_command == "list":
             config = load_config()
@@ -488,69 +377,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
             "profile_id": args.profile_id,
             "default_profile": config.get("default_profile"),
         }
-    if args.command == "project":
-        result = inspect_project_bundle(args.project, redact_paths=args.redact_paths)
-        return {
-            "status": "ready" if result["bundle_complete"] else "blocked",
-            "result": result,
-            "safe_next_actions": []
-            if result["bundle_complete"]
-            else [
-                "Provide the exact .aedt project together with its matching .aedb/edb.def bundle."
-            ],
-        }
-    if args.command == "capabilities":
-        return {
-            "status": "ready",
-            "capabilities": capability_map(
-                project=args.project, docs_root=args.docs_root, display=args.display
-            ),
-        }
-    if args.command == "runtime-snapshot":
-        return _execute_cli(
-            "runtime.snapshot",
-            {key: value for key, value in vars(args).items() if key not in {"command", "pretty"}},
-        )
-    if args.command == "layout":
-        return _execute_cli(
-            "layout.export_image",
-            {key: value for key, value in vars(args).items() if key not in {"command", "pretty"}},
-        )
-    if args.command == "model":
-        payload = {"redact_paths": args.redact_paths, "profile": args.profile}
-        if args.model_command == "apply":
-            plan = load_operation_plan(args.plan)
-            if args.profile and plan.get("profile") and args.profile != plan["profile"]:
-                raise ValueError("Command profile differs from the plan profile")
-            return _execute_cli("model.apply", {**payload, "plan": plan})
-        action = args.workspace_command
-        payload["workspace"] = str(args.workspace)
-        if action == "begin":
-            if bool(args.aedt_sha256) != bool(args.edb_definition_sha256):
-                raise ValueError("Both source fingerprints must be supplied together")
-            payload.update(
-                source=str(args.source),
-                adapter=args.adapter,
-                version=args.version,
-                design=args.design,
-                workspace_id=args.workspace_id,
-            )
-            if args.aedt_sha256:
-                payload["source_fingerprint"] = {
-                    "aedt_sha256": args.aedt_sha256,
-                    "edb_definition_sha256": args.edb_definition_sha256,
-                }
-        elif action == "reconcile":
-            payload["patch"] = load_workspace_patch(args.plan)
-        elif action in {"rollback", "abort", "promote"}:
-            payload["expected_workspace_revision"] = args.expected_revision
-            if action == "promote":
-                payload.update(
-                    output=str(args.output),
-                    promotion_id=args.promotion_id,
-                    retain_candidate=args.retain_candidate,
-                )
-        return _execute_cli("workspace." + action, payload)
+
     if args.command == "docs":
         if args.docs_command == "symbol":
             from .sdk_docs import describe
@@ -566,6 +393,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         if args.docs_command == "query":
             return query_docs(root, args.query, module=args.module, limit=args.limit)
         return get_doc(root, args.source_ref, focus=args.focus, max_chars=args.max_chars)
+
     if args.command == "skill":
         if args.skill_command == "status":
             return skill_status(args.selection, target=args.target, root=args.root)
@@ -574,11 +402,18 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 args.selection, target=args.target, root=args.root, force=args.force
             )
         return uninstall_skills(args.selection, target=args.target, root=args.root)
+
     raise ValueError(f"Unsupported command: {args.command}")
 
 
 def _exit_code(payload: dict[str, Any]) -> int:
-    return 0 if payload.get("status") in {"ready", "passed", "preserved", "removed"} else 1
+    return (
+        0
+        if payload.get("status")
+        in {"ready", "passed", "completed", "accepted", "preserved", "removed"}
+        or payload.get("ok") is True
+        else 1
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -591,42 +426,9 @@ def main(argv: list[str] | None = None) -> int:
         # on stderr and must not force callers to scrape a mixed stream.
         with redirect_stdout(sys.stderr):
             selected_profile = args.profile
-            model_needs_profile = False
-            if args.command == "model":
-                if args.model_command == "apply":
-                    model_needs_profile = True
-                    if not selected_profile:
-                        if args.plan == "-":
-                            raise ValueError(
-                                "--profile is required when an operation plan is read from stdin."
-                            )
-                        selected_profile = load_operation_plan(args.plan).get("profile")
-                elif args.workspace_command in {"reconcile", "promote"}:
-                    model_needs_profile = True
-                    _, manifest = load_workspace(args.workspace)
-                    workspace_profile = manifest.get("profile")
-                    if (
-                        selected_profile
-                        and workspace_profile
-                        and selected_profile != workspace_profile
-                    ):
-                        raise ValueError(
-                            "Profile mismatch: "
-                            f"command={selected_profile} workspace={workspace_profile}"
-                        )
-                    selected_profile = selected_profile or workspace_profile
             needs_profile = (
-                args.command == "layout"
-                or model_needs_profile
-                or args.command == "runtime-snapshot"
-                and args.live
-                or args.command == "capabilities"
-                and bool(selected_profile)
-                or args.command == "runtime"
-                and args.runtime_command == "worker"
-                and bool(selected_profile)
-                or args.command == "runtime"
-                and args.runtime_command == "serve"
+                args.command == "runtime"
+                and args.runtime_command in {"worker", "serve"}
                 and bool(selected_profile)
                 or args.command == "context-addin"
                 and args.context_addin_command in {"install", "uninstall", "refresh"}

@@ -1,4 +1,4 @@
-import json
+import os
 import shutil
 import sys
 import types
@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
-import jsonschema
+import pytest
 
 from ansysem_agent_bridge import aedt_context_tool, context_addin
 
@@ -17,7 +17,7 @@ def fake_registration(name, **kwargs):
     (folder / "Lib").mkdir(parents=True, exist_ok=True)
     source = Path(kwargs["script_file"])
     shutil.copy2(source, folder / "Lib" / source.name)
-    (folder / "run_pyaedt_toolkit_script.py").write_text("launcher")
+    (folder / "run_pyaedt_toolkit_script.py").write_text("launcher", encoding="utf-8")
     tab = project / "TabConfig.xml"
     root = ET.parse(tab).getroot() if tab.exists() else ET.Element("TabConfig")
     for item in list(root):
@@ -28,121 +28,12 @@ def fake_registration(name, **kwargs):
     return True
 
 
-def test_context_capture_keeps_project_path_out_of_token(tmp_path, monkeypatch):
-    monkeypatch.setattr(aedt_context_tool, "agent_home", lambda: tmp_path)
-    monkeypatch.setattr(
-        aedt_context_tool,
-        "_desktop_identity",
-        lambda: {
-            "profile": "demo",
-            "project": "/private/customer/demo.aedt",
-            "project_name": "demo",
-            "design": "Layout1",
-            "version": "2026.1",
-            "port": 1234,
-            "process_id": 99,
-            "display": ":4.0",
-        },
-    )
-    token = aedt_context_tool.capture_context(copy_to_clipboard=False)
-    assert "customer" not in token
-    from eda_bridge_runtime import EDAContext
-
-    context = EDAContext.decode(token)
-    assert context.protocol == "eda-context/v2"
-    assert context.origin["origin_id"].startswith("origin-")
-    assert context.session["display"] == ":4.0"
-    assert context.session["session_id"] == "aedt-99-1234"
-    assert context.target == {
-        "project_name": "demo",
-        "design": "Layout1",
-        "version": "2026.1",
-    }
-    assert context.capabilities["digest"].startswith("cap-")
-    assert set(context.locator) == {"context_id"}
-    record = json.loads(
-        (tmp_path / "runtime" / "contexts" / f"{context.locator['context_id']}.json").read_text()
-    )
-    assert record["target"]["project"] == "/private/customer/demo.aedt"
-
-
-def test_store_context_accepts_background_identity_without_process_id(tmp_path, monkeypatch):
-    from eda_bridge_runtime import EDAContext
-
-    monkeypatch.setattr(aedt_context_tool, "agent_home", lambda: tmp_path)
-    token = aedt_context_tool.store_context(
-        {
-            "project": "/private/scratch/demo.aedt",
-            "project_name": "demo",
-            "design": "Layout1",
-        },
-        connection_id="ansys-display4",
-    )
-    context = EDAContext.decode(token)
-    assert context.locator["connection_id"] == "ansys-display4"
-    assert "project" not in context.locator
-    assert context.freshness["scope"] == "durable"
-
-
-def test_store_context_binds_complete_bundle_state_only_in_private_record(tmp_path, monkeypatch):
-    from eda_bridge_runtime import EDAContext
-
-    project = tmp_path / "synthetic.aedt"
-    project.write_text("project", encoding="utf-8")
-    aedb = project.with_suffix(".aedb")
-    aedb.mkdir()
-    (aedb / "edb.def").write_text("edb", encoding="utf-8")
-    monkeypatch.setattr(aedt_context_tool, "agent_home", lambda: tmp_path)
-    token = aedt_context_tool.store_context(
-        {
-            "profile": "synthetic",
-            "project": str(project),
-            "project_name": "synthetic",
-            "design": "Layout1",
-            "version": "2026.1",
-            "display": ":4.0",
-        }
-    )
-    context = EDAContext.decode(token)
-    record = json.loads(
-        (tmp_path / "runtime" / "contexts" / f"{context.locator['context_id']}.json").read_text()
-    )
-    binding = record["binding"]
-    assert binding["resource_kind"] == "aedt-project"
-    assert len(binding["bundle_sha256"]) == 64
-    assert len(binding["state_revision"]) == 64
-    assert binding["bundle_sha256"] not in token
-    public_context = json.dumps(
-        {
-            "locator": context.locator,
-            "session": context.session,
-            "target": context.target,
-            "freshness": context.freshness,
-        },
-        sort_keys=True,
-    )
-    assert "bundle_sha256" not in public_context
-    assert "state_revision" not in public_context
-    assert str(project.resolve()) not in public_context
-    schema = json.loads(
-        (
-            Path(__file__).resolve().parents[1]
-            / "docs"
-            / "schemas"
-            / "ansysem-continuation-context-record-v1.schema.json"
-        ).read_text(encoding="utf-8")
-    )
-    jsonschema.validate(record, schema)
-
-
-def test_context_addin_install_uses_official_pyaedt_registration(tmp_path, monkeypatch):
+def test_context_addin_install_registers_single_copy_for_ai_button(tmp_path, monkeypatch):
     calls = []
 
     def add_script_to_menu(name, **kwargs):
         calls.append((name, kwargs))
         return fake_registration(name, **kwargs)
-
-    import sys
 
     monkeypatch.setitem(
         sys.modules,
@@ -157,22 +48,32 @@ def test_context_addin_install_uses_official_pyaedt_registration(tmp_path, monke
     assert result["right_click"]["status"] == "requires_live_session"
     assert result["verification"]["automation_status"] == "ready"
     assert context_addin.status(tmp_path)["files_intact"]
-    assert [call[0] for call in calls] == list(context_addin.TOOL_DIRECTORIES.values())
-    assert all(" " not in call[0] for call in calls)
+    assert [call[0] for call in calls] == ["CopyAgentContext"]
+    assert result["installed"] == ["Copy for AI"]
     assert result["verification"]["ui_visibility"] == "not_checked"
     assert all(call[1]["panel"] == context_addin.PANEL for call in calls)
     assert all(call[1]["icon_file"] == str(icon) for call in calls)
+
+    tab = tmp_path / "Toolkits" / "Project" / "TabConfig.xml"
+    buttons = list(ET.parse(tab).iter("button"))
+    assert len(buttons) == 1
+    assert buttons[0].get("label") == "Copy for AI"
+    assert buttons[0].get("script") == "CopyAgentContext/run_pyaedt_toolkit_script"
+    launcher = (
+        tmp_path / "Toolkits" / "Project" / "CopyAgentContext" / "run_pyaedt_toolkit_script.py"
+    ).read_text(encoding="utf-8")
+    assert "ansysem_agent_bridge.aedt_context_tool" in launcher
+    assert "extension_error_handler" not in launcher
 
 
 def test_context_addin_status_is_bounded_to_owned_actions(tmp_path):
     project = tmp_path / "Toolkits" / "Project"
     project.mkdir(parents=True)
-    for name in context_addin.TOOLS:
-        (project / name).mkdir()
-    (project / "TabConfig.xml").write_text("\n".join(context_addin.TOOLS), encoding="utf-8")
+    (project / "CopyAgentContext").mkdir()
+    (project / "TabConfig.xml").write_text("<TabConfig />", encoding="utf-8")
     result = context_addin.status(tmp_path)
     assert result["status"] == "not_installed"
-    assert not result["actions"]["Copy Agent Context"]["script_present"]
+    assert not result["actions"]["Copy for AI"]["script_present"]
 
 
 def test_context_addin_refresh_uses_existing_owned_desktop(monkeypatch):
@@ -235,12 +136,8 @@ def test_context_addin_install_prefers_live_personal_lib(tmp_path, monkeypatch):
 
 
 def test_context_addin_install_rejects_partial_live_identity(tmp_path):
-    try:
+    with pytest.raises(ValueError, match="provided together"):
         context_addin.install(tmp_path, version="2026.1")
-    except ValueError as exc:
-        assert "provided together" in str(exc)
-    else:
-        raise AssertionError("partial live identity was accepted")
 
 
 def test_install_upgrade_repair_preserves_unrelated_buttons_and_tracks_python(
@@ -252,7 +149,6 @@ def test_install_upgrade_repair_preserves_unrelated_buttons_and_tracks_python(
         SimpleNamespace(add_script_to_menu=fake_registration),
     )
     monkeypatch.setattr(context_addin, "_pyaedt_icon", lambda: tmp_path / "icon.png")
-    monkeypatch.setattr(context_addin, "_remove_owned_buttons", lambda *args, **kwargs: None)
     context_addin.install(tmp_path, profile_id="test-profile")
     tab = tmp_path / "Toolkits" / "Project" / "TabConfig.xml"
     tree = ET.parse(tab)
@@ -261,15 +157,15 @@ def test_install_upgrade_repair_preserves_unrelated_buttons_and_tracks_python(
     script = (
         tmp_path / "Toolkits" / "Project" / "CopyAgentContext" / "Lib" / "copy_agent_context.py"
     )
-    script.write_text("stale copied file")
+    script.write_text("stale copied file", encoding="utf-8")
     assert context_addin.status(tmp_path)["status"] == "repair_required"
     context_addin.reconcile_configured("test-profile")
     assert context_addin.status(tmp_path)["automation_status"] == "ready"
     assert context_addin.status(tmp_path)["right_click"]["status"] == "requires_live_session"
-    assert "User Tool" in tab.read_text()
-    assert len(list(ET.parse(tab).iter("button"))) == len(context_addin.TOOLS) + 1
+    assert "User Tool" in tab.read_text(encoding="utf-8")
+    assert len(list(ET.parse(tab).iter("button"))) == 2
     context_addin.reconcile_configured("test-profile")
-    assert len(list(ET.parse(tab).iter("button"))) == len(context_addin.TOOLS) + 1
+    assert len(list(ET.parse(tab).iter("button"))) == 2
     old = context_addin._signature()
     monkeypatch.setattr(context_addin, "_signature", lambda: {**old, "python": "/new/python"})
     assert context_addin.status(tmp_path)["status"] == "repair_required"
@@ -285,10 +181,9 @@ def test_uninstall_forgets_registration_so_startup_does_not_reinstall(tmp_path, 
     monkeypatch.setitem(
         sys.modules,
         "ansys.aedt.core.extensions.customize_automation_tab",
-        SimpleNamespace(add_script_to_menu=fake_registration, tab_map=lambda name: name),
+        SimpleNamespace(add_script_to_menu=fake_registration),
     )
     monkeypatch.setattr(context_addin, "_pyaedt_icon", lambda: tmp_path / "icon.png")
-    monkeypatch.setattr(context_addin, "_remove_owned_buttons", lambda *args, **kwargs: None)
     context_addin.install(tmp_path, profile_id="demo")
     context_addin.uninstall(tmp_path)
     assert context_addin.reconcile_configured("demo")["status"] == "not_configured"
@@ -296,15 +191,12 @@ def test_uninstall_forgets_registration_so_startup_does_not_reinstall(tmp_path, 
 
 
 def test_install_requires_actual_personal_lib_and_reuses_registered_root(tmp_path, monkeypatch):
-    import pytest
-
     monkeypatch.setitem(
         sys.modules,
         "ansys.aedt.core.extensions.customize_automation_tab",
         SimpleNamespace(add_script_to_menu=fake_registration),
     )
     monkeypatch.setattr(context_addin, "_pyaedt_icon", lambda: tmp_path / "icon.png")
-    monkeypatch.setattr(context_addin, "_remove_owned_buttons", lambda *args, **kwargs: None)
     with pytest.raises(ValueError, match="actual AEDT PersonalLib"):
         context_addin.install(profile_id="demo")
     context_addin.install(tmp_path, profile_id="demo")
@@ -349,15 +241,11 @@ def test_button_bootstrap_routes_registered_profile_and_preserves_live_identity(
     )
     aedt_context_tool._prepare_button_process("copy")
     assert calls == [(("selected", ["copy"]), {"module": "ansysem_agent_bridge.aedt_context_tool"})]
-    import os
-
     assert os.environ["PYAEDT_PROCESS_ID"] == "123"
     assert os.environ["PYAEDT_DESKTOP_PORT"] == "456"
 
 
 def test_button_child_keeps_captured_display_over_profile_default(monkeypatch):
-    import os
-
     monkeypatch.setenv("ANSYSEM_CONTEXT_BOOTSTRAPPED", "1")
     monkeypatch.setenv("ANSYSEM_CONTEXT_DISPLAY", ":4.0")
     monkeypatch.setenv("DISPLAY", ":3.0")
@@ -365,9 +253,8 @@ def test_button_child_keeps_captured_display_over_profile_default(monkeypatch):
     assert os.environ["DISPLAY"] == ":4.0"
 
 
-def test_button_requires_session_identity_before_loading_sdk(monkeypatch):
-    import pytest
-
+def test_button_requires_session_identity_when_no_snapshot_provided(monkeypatch):
+    monkeypatch.delenv("ANSYSEM_CONTEXT_CAPTURE", raising=False)
     monkeypatch.delenv("PYAEDT_PROCESS_ID", raising=False)
     with pytest.raises(RuntimeError, match="exact AEDT session"):
         aedt_context_tool._desktop_identity()

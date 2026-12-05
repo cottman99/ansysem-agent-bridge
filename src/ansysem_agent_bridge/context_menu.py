@@ -11,6 +11,7 @@ from typing import Any
 
 NS = "http://www.ansys.com/uiConfigMenu"
 MARKER = ".eda-agent-menu.json"
+MENU_LABEL = "Copy for AI"
 # AEDT accepts at most 100 custom menu entries. Register the two EM editors
 # covered by this add-in instead of filling the global table with unused types.
 DESIGNS = ("HFSS", "HFSS 3D Layout Design")
@@ -51,7 +52,7 @@ def contexts():
 def _launcher(scope: str) -> str:
     # Capture inside AEDT before launching CPython: neither a changed focus nor
     # slow process startup may silently replace the user's clicked target.
-    return """# Generated EDA Agent menu entry. Runs inside AEDT (IronPython).
+    return """# Generated Copy for AI menu entry. Runs inside AEDT (IronPython).
 import json
 import os
 _eda_base = os.path.join(
@@ -121,26 +122,29 @@ def install(personal_lib: Path, *, desktop=None, registration=None, backup: Path
         for child in list(parent_node):
             script = child.find(f"{{{NS}}}ScriptPath")
             if script is not None and any(
-                marker in (script.text or "")
-                for marker in ("/EDA Agent Menus/", "/CopyAgentContext/Lib/menus/")
+                tag in (script.text or "")
+                for tag in ("/EDA Agent Menus/", "/CopyAgentContext/Lib/menus/")
             ):
                 parent_node.remove(child)
     scripts = personal_lib / "Toolkits" / "Project" / "CopyAgentContext" / "Lib" / "menus"
     scripts.mkdir(parents=True, exist_ok=True)
     owned = []
+    written_files: set[str] = set()
     for context_name, scope in contexts():
         context = next((c for c in root if c.get("name") == context_name), None)
         if context is None:
             context = ET.SubElement(root, f"{{{NS}}}Context", name=context_name)
-        commands = [(scope, "Copy Agent Context..." if "/Item" in scope else "Copy Agent Context")]
-        for command, label in commands:
-            filename = hashlib.sha256(command.encode()).hexdigest()[:16] + ".py"
-            (scripts / filename).write_text(_launcher(command), encoding="utf-8")
-            menu = ET.SubElement(context, f"{{{NS}}}CustomMenu", action="add")
-            ET.SubElement(menu, f"{{{NS}}}MenuName").text = label
-            script = "$PERSONALLIB/Toolkits/Project/CopyAgentContext/Lib/menus/" + filename
-            ET.SubElement(menu, f"{{{NS}}}ScriptPath").text = script
-            owned.append({"context": context_name, "label": label, "script": script})
+        filename = hashlib.sha256(scope.encode()).hexdigest()[:16] + ".py"
+        written_files.add(filename)
+        (scripts / filename).write_text(_launcher(scope), encoding="utf-8")
+        menu = ET.SubElement(context, f"{{{NS}}}CustomMenu", action="add")
+        ET.SubElement(menu, f"{{{NS}}}MenuName").text = MENU_LABEL
+        script = "$PERSONALLIB/Toolkits/Project/CopyAgentContext/Lib/menus/" + filename
+        ET.SubElement(menu, f"{{{NS}}}ScriptPath").text = script
+        owned.append({"context": context_name, "label": MENU_LABEL, "script": script})
+    for stale in list(scripts.glob("*.py")):
+        if stale.name not in written_files:
+            stale.unlink(missing_ok=True)
     ET.indent(root)
     custom_count = len(list(root.iter(f"{{{NS}}}CustomMenu")))
     for path in destination.glob("*.xml"):
@@ -214,9 +218,7 @@ def uninstall(registration: dict[str, Any] | None, *, backup: Path) -> None:
     for context in root:
         for menu in list(context):
             script = menu.findtext(f"{{{NS}}}ScriptPath", "")
-            if any(
-                marker in script for marker in ("/EDA Agent Menus/", "/CopyAgentContext/Lib/menus/")
-            ):
+            if any(tag in script for tag in ("/EDA Agent Menus/", "/CopyAgentContext/Lib/menus/")):
                 context.remove(menu)
     ET.ElementTree(root).write(xml_path, encoding="utf-8", xml_declaration=True)
     # Retain the ownership marker so a subsequent explicit install can safely

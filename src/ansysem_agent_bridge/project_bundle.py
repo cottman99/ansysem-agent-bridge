@@ -37,23 +37,25 @@ def sync_directory(path: str | Path) -> None:
 def _bundle_files(project: Path) -> list[tuple[str, Path]]:
     aedb = project.with_suffix(".aedb")
     files = [(project.name, project)]
-    files.extend(
-        (f"{aedb.name}/{path.relative_to(aedb).as_posix()}", path)
-        for path in sorted(item for item in aedb.rglob("*") if item.is_file())
-    )
+    if aedb.is_dir():
+        files.extend(
+            (f"{aedb.name}/{path.relative_to(aedb).as_posix()}", path)
+            for path in sorted(item for item in aedb.rglob("*") if item.is_file())
+        )
     return files
 
 
-def _require_complete_bundle(project: Path) -> None:
+def _require_complete_bundle(project: Path, *, require_aedb: bool = False) -> None:
     if project.suffix.casefold() != ".aedt":
         raise ValueError(f"Expected an .aedt project: {project}")
     if not project.is_file():
         raise ValueError(f"Project file is missing: {project}")
     aedb = project.with_suffix(".aedb")
-    if not aedb.is_dir():
+    if aedb.is_dir():
+        if not (aedb / "edb.def").is_file():
+            raise ValueError(f"EDB definition is missing: {aedb / 'edb.def'}")
+    elif require_aedb:
         raise ValueError(f"EDB directory is missing: {aedb}")
-    if not (aedb / "edb.def").is_file():
-        raise ValueError(f"EDB definition is missing: {aedb / 'edb.def'}")
 
 
 def bundle_content_summary(project: str | Path) -> dict[str, str]:
@@ -82,7 +84,7 @@ def bundle_content_summary(project: str | Path) -> dict[str, str]:
 
 
 def bundle_content_sha256(project: str | Path) -> str:
-    """Return one compact digest for every file in an AEDT/EDB bundle."""
+    """Return one compact digest for every file in an AEDT project (with optional EDB)."""
 
     return bundle_content_summary(project)["bundle_sha256"]
 
@@ -130,12 +132,14 @@ def _copy_file_best_effort(
 
 
 def copy_project_bundle(source: str | Path, destination: str | Path) -> dict[str, Any]:
-    """Copy a complete bundle, using copy-on-write when the host supports it."""
+    """Copy a standalone .aedt or .aedt+.aedb bundle, using copy-on-write when supported."""
 
     source_path = Path(source).expanduser().resolve()
     destination_path = Path(destination).expanduser().resolve()
     _require_complete_bundle(source_path)
-    if destination_path.exists() or destination_path.with_suffix(".aedb").exists():
+    source_aedb = source_path.with_suffix(".aedb")
+    has_aedb = source_aedb.is_dir()
+    if destination_path.exists() or (has_aedb and destination_path.with_suffix(".aedb").exists()):
         raise ValueError("Destination project bundle already exists.")
     destination_path.parent.mkdir(parents=True, exist_ok=True)
     counts = {"reflink": 0, "copy": 0, "logical_bytes": 0}
@@ -147,11 +151,12 @@ def copy_project_bundle(source: str | Path, destination: str | Path) -> dict[str
         return str(copied)
 
     copy_file(str(source_path), str(destination_path))
-    shutil.copytree(
-        source_path.with_suffix(".aedb"),
-        destination_path.with_suffix(".aedb"),
-        copy_function=copy_file,
-    )
+    if has_aedb:
+        shutil.copytree(
+            source_aedb,
+            destination_path.with_suffix(".aedb"),
+            copy_function=copy_file,
+        )
     if counts["reflink"] and not counts["copy"]:
         strategy = "reflink"
     elif counts["reflink"]:
@@ -162,6 +167,7 @@ def copy_project_bundle(source: str | Path, destination: str | Path) -> dict[str
         "strategy": strategy,
         "file_count": counts["reflink"] + counts["copy"],
         "logical_bytes": counts["logical_bytes"],
+        "has_aedb": has_aedb,
     }
 
 
@@ -171,17 +177,19 @@ def commit_staged_project_bundle(
     *,
     extra_moves: list[tuple[str | Path, str | Path]] | None = None,
 ) -> None:
-    """Commit a staged bundle with the AEDT file as the final visible marker.
+    """Commit a staged project or bundle with the `.aedt` file as the final visible marker.
 
-    A project bundle spans multiple filesystem entries and therefore cannot be
-    renamed atomically as one object. Move the EDB and any result artifacts
-    first, move the `.aedt` file last, and restore already-moved entries if a
-    later rename fails.
+    Move any sibling `.aedb` directory and extra result/artifact entries first,
+    move the `.aedt` file last, and restore already-moved entries if a later
+    rename fails. Pure 3D HFSS `.aedt` projects without `.aedb` commit cleanly.
     """
 
     staged = Path(staged_project)
     output = Path(output_project)
-    moves = [(staged.with_suffix(".aedb"), output.with_suffix(".aedb"))]
+    moves: list[tuple[Path, Path]] = []
+    staged_aedb = staged.with_suffix(".aedb")
+    if staged_aedb.exists():
+        moves.append((staged_aedb, output.with_suffix(".aedb")))
     moves.extend((Path(source), Path(destination)) for source, destination in extra_moves or [])
     moves.append((staged, output))
     for source, destination in moves:
@@ -218,24 +226,28 @@ def inspect_project_bundle(project: str | Path, *, redact_paths: bool = False) -
     edb_def = aedb / "edb.def"
     project_exists = path.is_file()
     aedb_exists = aedb.is_dir()
-    payload = {
+    edb_def_exists = edb_def.is_file()
+    bundle_complete = project_exists and (not aedb_exists or edb_def_exists)
+    if not project_exists:
+        project_kind = "unknown"
+        reason: str | None = "project_missing"
+    elif aedb_exists:
+        project_kind = "aedt-edb-bundle"
+        reason = None if edb_def_exists else "edb_definition_missing"
+    else:
+        project_kind = "aedt-standalone"
+        reason = None
+    return {
         "schema_version": 1,
         "project": path.name if redact_paths else str(path),
         "project_name": path.stem,
+        "project_kind": project_kind,
         "project_exists": project_exists,
         "project_size": path.stat().st_size if project_exists else None,
         "project_sha256": sha256_file(path) if project_exists else None,
         "aedb": aedb.name if redact_paths else str(aedb),
         "aedb_exists": aedb_exists,
-        "edb_definition_exists": edb_def.is_file(),
-        "bundle_complete": project_exists and aedb_exists and edb_def.is_file(),
+        "edb_definition_exists": edb_def_exists,
+        "bundle_complete": bundle_complete,
+        "reason": reason,
     }
-    if not project_exists:
-        payload["reason"] = "project_missing"
-    elif not aedb_exists:
-        payload["reason"] = "aedb_missing"
-    elif not edb_def.is_file():
-        payload["reason"] = "edb_definition_missing"
-    else:
-        payload["reason"] = None
-    return payload

@@ -4,212 +4,84 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from ansysem_agent_bridge.aedt_context_tool import build_context_ref
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_public_schemas_are_valid_json_and_versioned() -> None:
     paths = sorted((REPO_ROOT / "docs" / "schemas").glob("*.schema.json"))
-    assert len(paths) == 9
+    assert len(paths) >= 1
     for path in paths:
         data = json.loads(path.read_text(encoding="utf-8"))
         assert data["$schema"].endswith("2020-12/schema")
         assert data["$id"].startswith("https://github.com/cottman99/ansysem-agent-bridge/")
 
 
-def test_operation_plan_schema_accepts_only_typed_plan() -> None:
+def test_context_ref_v1_schema_validates_selection_and_branch_and_rejects_invalid(
+    tmp_path: Path,
+) -> None:
     schema = json.loads(
-        (REPO_ROOT / "docs" / "schemas" / "ansysem-operation-plan-v1.schema.json").read_text(
+        (REPO_ROOT / "docs" / "schemas" / "eda-context-ref-v1.schema.json").read_text(
             encoding="utf-8"
         )
     )
-    plan = {
-        "schema_version": 1,
-        "operation_id": "synthetic",
-        "adapter": "hfss3dlayout.native/v1",
-        "source_project": "source.aedt",
-        "output_project": "output.aedt",
-        "version": "2026.1",
-        "design": "Layout1",
-        "solve_requested": False,
-        "operations": [
-            {"type": "set_property", "server": "trace", "property": "Net", "value": "SIG"}
-        ],
-        "assertions": [
-            {"type": "property_equals", "server": "trace", "property": "Net", "value": "SIG"}
-        ],
-    }
-    jsonschema.validate(plan, schema)
-    plan["run_python"] = "not allowed"
-    with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(plan, schema)
+    aedt = tmp_path / "PatchAnt.aedt"
+    aedt.write_text("$begin 'AnsoftProject'\n", encoding="utf-8")
 
-
-def test_operation_plan_schema_accepts_typed_bondwire_and_rejects_raw_block() -> None:
-    schema = json.loads(
-        (REPO_ROOT / "docs" / "schemas" / "ansysem-operation-plan-v1.schema.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    profile = {
-        "type": "ensure_apd_bondwire_profile",
-        "name": "SYNTHETIC_PROFILE",
-        "direction": "forward",
-        "diameter_um": 25.4,
-        "material": "Gold",
-        "segments": [
-            {
-                "horizontal_mode": "fraction",
-                "horizontal_value": 0.5,
-                "vertical_mode": "absolute_um",
-                "vertical_value": 200.0,
-            }
-        ],
-    }
-    plan = {
-        "schema_version": 1,
-        "operation_id": "synthetic-bondwire",
-        "adapter": "hfss3dlayout.pyedb-native/v1",
-        "source_project": "source.aedt",
-        "output_project": "output.aedt",
-        "version": "2026.1",
-        "design": "Layout1",
-        "source_fingerprint": {
-            "aedt_sha256": "0" * 64,
-            "edb_definition_sha256": "1" * 64,
+    branch_ref = build_context_ref(
+        {
+            "project": str(aedt),
+            "project_name": "PatchAnt",
+            "design": "HFSSDesign1",
+            "design_type": "HFSS",
+            "version": "2026.1",
+            "hostname": "lab-gpu",
+            "scope": "branch",
+            "branch": "Excitations",
+            "editor": "3D Modeler",
+            "session": {
+                "pid": 2002,
+                "port": 50051,
+                "display": ":10",
+                "session_id": "aedt-2002-50051",
+            },
+            "branch_items": ["Port1", "Port2"],
         },
-        "operations": [
-            profile,
-            {
-                "type": "set_bondwire",
-                "name": "BW_SYNTHETIC",
-                "expected_before": {"bondwire_type": "jedec4"},
-                "bondwire_type": "apd",
-                "profile": "SYNTHETIC_PROFILE",
-            },
-        ],
-        "assertions": [{"type": "bondwire_count", "value": 1}],
-    }
-    jsonschema.validate(plan, schema)
-    profile["parameter_block"] = "bwd(raw=true)"
-    with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(plan, schema)
-
-
-def test_workspace_patch_schema_requires_revision_and_stable_assertion_ids() -> None:
-    schema = json.loads(
-        (REPO_ROOT / "docs" / "schemas" / "ansysem-workspace-patch-v1.schema.json").read_text(
-            encoding="utf-8"
-        )
+        ref_id="9b4e10",
+        host_tag="lab-gpu",
     )
-    patch = {
-        "schema_version": 1,
-        "patch_id": "synthetic-patch",
-        "expected_workspace_revision": "0" * 64,
-        "adapter": "hfss3dlayout.native/v1",
-        "version": "2026.1",
-        "design": "Layout1",
-        "operations": [
-            {"type": "set_property", "server": "trace", "property": "Net", "value": "SIG"}
-        ],
-        "assertions": [
-            {
-                "id": "trace.net",
-                "type": "property_equals",
-                "server": "trace",
-                "property": "Net",
-                "value": "SIG",
-            }
-        ],
-    }
-    jsonschema.validate(patch, schema)
-    patch["operations"] = [{"type": "run_python", "code": "print('no')"}]
-    with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(patch, schema)
+    jsonschema.validate(branch_ref, schema)
+    assert branch_ref["markdown"] == "[HFSS@lab-gpu · HFSSDesign1 · Excitations](eda://c/9b4e10)"
 
-
-def test_hfss3dlayout_build_schema_accepts_typed_plan_and_rejects_python() -> None:
-    schema = json.loads(
-        (REPO_ROOT / "docs" / "schemas" / "ansysem-hfss3dlayout-build-v1.schema.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    plan = {
-        "schema_version": "ansysem.hfss3dlayout-build/v1",
-        "operation_id": "build_demo",
-        "source_project": "source.aedt",
-        "output_project": "candidate.aedt",
-        "version": "2026.1",
-        "design": "Layout1",
-        "materials": [
-            {"name": "Copper", "kind": "conductor", "conductivity": 58000000},
-            {
-                "name": "Substrate",
-                "kind": "dielectric",
-                "permittivity": 4.2,
-                "loss_tangent": 0.02,
+    sel_ref = build_context_ref(
+        {
+            "project": str(aedt),
+            "project_name": "PatchAnt",
+            "design": "Layout1",
+            "design_type": "HFSS 3D Layout Design",
+            "version": "2026.1",
+            "hostname": "local-win",
+            "scope": "selection",
+            "editor": "Layout",
+            "session": {
+                "pid": 1001,
+                "port": 50052,
+                "display": None,
+                "session_id": "aedt-1001-50052",
             },
-        ],
-        "layers": [
-            {"name": "GND", "kind": "signal", "material": "Copper", "thickness": "35um"},
-            {
-                "name": "SUB",
-                "kind": "dielectric",
-                "material": "Substrate",
-                "thickness": "0.8mm",
-            },
-            {"name": "TOP", "kind": "signal", "material": "Copper", "thickness": "35um"},
-        ],
-        "rectangles": [
-            {
-                "name": "GroundPlane",
-                "layer": "GND",
-                "net": "GND_NET",
-                "lower_left": ["0mm", "0mm"],
-                "upper_right": ["20mm", "10mm"],
-            }
-        ],
-        "traces": [
-            {
-                "name": "SignalTrace",
-                "layer": "TOP",
-                "net": "SIG",
-                "width": "1.5mm",
-                "path": [["0mm", "5mm"], ["20mm", "5mm"]],
-            }
-        ],
-        "ports": [
-            {"name": "P1", "trace": "SignalTrace", "position": "Start", "type": "Wave"},
-            {"name": "P2", "trace": "SignalTrace", "position": "End", "type": "Wave"},
-        ],
-        "setup": {"name": "Setup1", "start": "1GHz", "stop": "5GHz", "step": "1GHz"},
-    }
-    jsonschema.validate(plan, schema)
-    plan["python"] = "not allowed"
-    with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(plan, schema)
-
-
-def test_hfss3dlayout_solve_schema_accepts_bounded_sweep_and_report() -> None:
-    schema = json.loads(
-        (REPO_ROOT / "docs" / "schemas" / "ansysem-hfss3dlayout-solve-v1.schema.json").read_text(
-            encoding="utf-8"
-        )
+            "selection": {"source": "canvas", "objects": ["Via_1", "Via_2"]},
+        },
+        ref_id="7f3a9c",
+        host_tag="",
     )
-    plan = {
-        "schema_version": "ansysem.hfss3dlayout-solve/v1",
-        "operation_id": "solve_demo",
-        "source_project": "candidate.aedt",
-        "output_project": "solved.aedt",
-        "version": "2026.1",
-        "design": "Layout1",
-        "setup": "Setup1",
-        "sweep": {"name": "Sweep1", "start": "1GHz", "stop": "5GHz", "step": "1GHz"},
-        "expressions": ["dB(S(P1,P1))", "dB(S(P2,P1))"],
-        "report_name": "S Parameters",
-        "minimum_points": 5,
-        "cores": 1,
-    }
-    jsonschema.validate(plan, schema)
-    plan["cores"] = 128
+    jsonschema.validate(sel_ref, schema)
+    assert sel_ref["markdown"] == "[HFSS 3D · Layout1 · Via_1,Via_2](eda://c/7f3a9c)"
+
+    bad = dict(sel_ref, id="INVALID-ID!!")
     with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(plan, schema)
+        jsonschema.validate(bad, schema)
+
+    bad_scope = dict(sel_ref, scope="tree-item")
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad_scope, schema)

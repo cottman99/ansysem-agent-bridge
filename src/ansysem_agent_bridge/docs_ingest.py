@@ -20,6 +20,46 @@ from .config import agent_home
 _EXTENSIONS = {".html", ".htm", ".md", ".rst", ".py", ".pyi"}
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        from eda_bridge_runtime.jobs import pid_is_alive
+
+        return bool(pid_is_alive(pid))
+    except ImportError:
+        pass
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = wintypes.DWORD()
+            return (
+                bool(kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)))
+                and exit_code.value == 259
+            )
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def discover_docs_root(installation_root: str | Path) -> Path | None:
     root = Path(installation_root)
     for candidate in (
@@ -199,8 +239,6 @@ def ensure_docs(
         temporary.write_text(json.dumps(state), encoding="utf-8")
         os.replace(temporary, pointer)
         if background and not state["build_complete"]:
-            from eda_bridge_runtime.jobs import _pid_is_alive
-
             pid_file = cache / "builder.pid"
             try:
                 active = _pid_is_alive(int(pid_file.read_text()))

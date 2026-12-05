@@ -151,3 +151,39 @@ def test_worker_rejects_expired_ownership_before_opening_sdk(fixture):
             plan(source), redact_paths=False, binding=None, admission=admission
         )
     assert opened == []
+
+
+def test_execute_native_program_reaps_recorded_session_pids_on_cancel_or_timeout(
+    tmp_path, monkeypatch
+):
+    import json
+
+    source = tmp_path / "source.aedb"
+    source.mkdir()
+    (source / "edb.def").write_text("original", encoding="utf-8")
+    monkeypatch.setenv("ANSYSEM_AGENT_HOME", str(tmp_path / "agent"))
+    store = LeaseStore(tmp_path / "resources.sqlite3")
+    lease = store.acquire(str(source), "worker")
+    admission = {"store": str(tmp_path / "resources.sqlite3"), "leases": [lease.__dict__]}
+
+    reaped_files: list[Path] = []
+    monkeypatch.setattr(
+        native_program,
+        "_reap_session_pids",
+        lambda path: reaped_files.append(path) or [424242],
+    )
+
+    def fake_run_owned_process(cmd, **kwargs):
+        del kwargs
+        req_idx = cmd.index("--request") + 1
+        run_dir = Path(cmd[req_idx]).parent
+        (run_dir / "session_pids.json").write_text(
+            json.dumps({"odesktop_pid": 424242, "pids": [424242]}), encoding="utf-8"
+        )
+        raise ExecutionError("timed_out", "Solver timed out")
+
+    monkeypatch.setattr(native_program, "run_owned_process", fake_run_owned_process)
+    with pytest.raises(ExecutionError, match="timed out"):
+        native_program.execute_native_program(plan(source), redact_paths=False, admission=admission)
+    assert len(reaped_files) == 1
+    assert reaped_files[0].name == "session_pids.json"

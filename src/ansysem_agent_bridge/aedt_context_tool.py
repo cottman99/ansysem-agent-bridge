@@ -1,12 +1,13 @@
-"""Small PyAEDT toolkit actions for explicit, secret-free Agent context."""
+"""Fast zero-popup Copy for AI capture producing canonical eda.context-ref/v1 records."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
-import sqlite3
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,669 +17,419 @@ from pathlib import Path
 from typing import Any
 
 from .config import agent_home, load_config
-from .project_bundle import bundle_content_summary, bundle_state_revision
+
+CONTEXT_REF_SCHEMA = "eda.context-ref/v1"
+CONTEXT_ID_RE = re.compile(r"^[a-z0-9]{6,16}$")
+CONTEXT_RETENTION_KEEP = 200
+CONTEXT_RETENTION_PRUNE_THRESHOLD = 220
+_VALID_SCOPES = frozenset({"selection", "design", "workspace", "project", "branch", "dds"})
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _context_root() -> Path:
-    path = agent_home() / "runtime" / "contexts"
-    path.mkdir(parents=True, exist_ok=True)
+def contexts_dir(*, ensure: bool = False) -> Path:
+    path = agent_home(ensure=ensure) / "contexts"
+    if ensure:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def vnext_staging_path() -> Path:
-    path = agent_home() / "runtime" / "vnext-staging.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+def normalize_context_id(raw: str) -> str | None:
+    text = str(raw or "").strip()
+    if text.startswith("eda://c/"):
+        text = text[len("eda://c/") :]
+    return text if CONTEXT_ID_RE.fullmatch(text) else None
 
 
-def _load_vnext_batch(path: Path | None = None) -> dict[str, Any]:
-    target = path or vnext_staging_path()
-    if target.is_file():
+def _fast_stat_revision(project_path: str | Path | None) -> dict[str, Any]:
+    """Stat-only revision (single os.stat, zero .aedb directory walk or SHA-256)."""
+    if project_path:
         try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("groups"), list):
-                return data
-        except (OSError, ValueError):
+            st = os.stat(project_path)
+            return {
+                "kind": "stat_revision",
+                "value": f"mtime:{st.st_mtime_ns}:size:{st.st_size}",
+                "stat_mtime_ns": int(st.st_mtime_ns),
+            }
+        except OSError:
             pass
     return {
-        "schema_version": 1,
-        "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
-        "state": "staging",
-        "groups": [],
-        "updated_at": _utc_now(),
+        "kind": "stat_revision",
+        "value": "unsaved",
+        "stat_mtime_ns": 0,
     }
 
 
-def _group_label_for_index(idx: int) -> str:
-    return f"#{idx + 1}"
+def _eda_kind_and_prefix(identity: dict[str, Any]) -> tuple[str, str]:
+    design_type = str(identity.get("design_type") or "").casefold()
+    editor = str(
+        identity.get("editor") or (identity.get("selection") or {}).get("editor") or ""
+    ).casefold()
+    if (
+        "3d layout" in design_type
+        or "planarem" in design_type
+        or "hfss3dlayout" in design_type
+        or editor == "layout"
+    ):
+        return ("hfss3dlayout", "HFSS 3D")
+    if "hfss" in design_type:
+        return ("hfss", "HFSS")
+    return ("aedt", "AEDT")
 
 
-def format_vnext_batch_clipboard(batch: dict[str, Any]) -> str:
-    """Format a compact, pasteable summary for Codex CLI / Claude Code / offline web LLMs."""
-    groups = batch.get("groups") or []
-    if not groups:
-        return ""
-    lines = [f"[EDA Staged Batch {batch.get('batch_id', '')} | Ansys AEDT]"]
-    for g in groups:
-        sel = g.get("selection") or []
-        names = [str(s.get("name") or s.get("id") or s.get("path") or "") for s in sel[:6]]
-        sel_str = ", ".join(n for n in names if n) or "active design"
-        note = str(g.get("note") or "").strip()
-        line = f"- {g.get('label', 'Group')} ({g.get('cellview', '')} [{sel_str}])"
-        if note:
-            line += f": {note}"
-        lines.append(line)
-    lines.append("(Call eda.context to inspect exact objects & bundle SHA-256 fingerprints.)")
-    return "\n".join(lines)
+def _resolve_host_tag(hostname: str, explicit_host_tag: str | None = None) -> str:
+    if explicit_host_tag is not None:
+        return explicit_host_tag.strip()
+    configured = os.environ.get("ANSYSEM_AGENT_HOST_TAG", "").strip()
+    if configured:
+        return configured
+    is_remote = bool(
+        os.environ.get("SSH_CONNECTION")
+        or os.environ.get("SSH_CLIENT")
+        or os.environ.get("SSH_TTY")
+        or os.environ.get("ANSYSEM_AGENT_REMOTE") == "1"
+    )
+    if is_remote and hostname:
+        return hostname.split(".")[0]
+    return ""
 
 
-def stage_selection_to_vnext(
+def _sanitize_label(text: str) -> str:
+    return re.sub(r"[\]\r\n]+", " ", text).strip()
+
+
+def _normalize_selection(raw_selection: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_selection, list):
+        items: list[dict[str, Any]] = []
+        for entry in raw_selection:
+            if isinstance(entry, dict) and entry.get("name"):
+                items.append(dict(entry))
+            elif isinstance(entry, str) and entry.strip():
+                items.append({"name": entry.strip(), "kind": "object"})
+        return items
+    if not isinstance(raw_selection, dict):
+        return []
+    objects = [str(x) for x in (raw_selection.get("objects") or []) if str(x)]
+    hierarchy = [str(x) for x in (raw_selection.get("hierarchy") or []) if str(x)]
+    names = objects or hierarchy
+    result: list[dict[str, Any]] = []
+    for idx, name in enumerate(names):
+        item: dict[str, Any] = {"name": name, "kind": "object"}
+        if idx < len(hierarchy) and hierarchy[idx] != name:
+            item["hierarchy"] = hierarchy[idx]
+        result.append(item)
+    return result
+
+
+def build_context_ref(
     identity: dict[str, Any],
     *,
-    note: str = "",
-    dispatch: bool = False,
-    clear: bool = False,
-    staging_path: Path | None = None,
+    ref_id: str | None = None,
+    host_tag: str | None = None,
 ) -> dict[str, Any]:
-    """Append an AEDT canvas/tree selection group into vnext-staging.json for SSE/MCP sync."""
-    target = staging_path or vnext_staging_path()
-    if clear:
-        empty = {
-            "schema_version": 1,
-            "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
-            "state": "staging",
-            "groups": [],
-            "updated_at": _utc_now(),
-        }
-        _write_private_json(target, empty)
-        return empty
+    """Convert a native AEDT snapshot into a canonical eda.context-ref/v1 document."""
+    cid = ref_id or secrets.token_hex(3)
+    if not CONTEXT_ID_RE.fullmatch(cid):
+        raise ValueError(f"Invalid context reference id: {cid!r}")
+    uri = f"eda://c/{cid}"
 
-    batch = _load_vnext_batch(target)
-    if batch.get("state") in {"dispatched", "consumed"}:
-        batch = {
-            "schema_version": 1,
-            "batch_id": "batch_" + hashlib.sha256(_utc_now().encode("utf-8")).hexdigest()[:12],
-            "state": "staging",
-            "groups": [],
-            "updated_at": _utc_now(),
-        }
+    eda_code, eda_prefix = _eda_kind_and_prefix(identity)
+    hostname = str(identity.get("hostname") or socket.gethostname())
+    resolved_tag = _resolve_host_tag(hostname, explicit_host_tag=host_tag)
+    eda_head = f"{eda_prefix}@{resolved_tag}" if resolved_tag else eda_prefix
 
-    sel = identity.get("selection") or {}
-    items: list[dict[str, Any]] = []
-    if isinstance(sel.get("hierarchy"), list) and sel["hierarchy"]:
-        for name in sel["hierarchy"][:32]:
-            items.append({"name": str(name), "type": "canvas_object"})
-    elif isinstance(sel.get("objects"), list) and sel["objects"]:
-        for name in sel["objects"][:32]:
-            items.append({"name": str(name), "type": "canvas_object"})
-    elif isinstance(sel.get("items"), list) and sel["items"]:
-        for item in sel["items"][:32]:
-            items.append({"name": str(item.get("name") or ""), "path": item.get("path")})
-    elif isinstance(sel.get("path"), list) and sel["path"]:
-        items.append({"name": str(sel["path"][-1]), "path": list(sel["path"])})
+    raw_scope = str(identity.get("scope") or identity.get("target_kind") or "design")
+    if raw_scope in {"tree-folder", "tree-item"}:
+        scope = "branch"
+    elif raw_scope in _VALID_SCOPES:
+        scope = raw_scope
+    else:
+        scope = "design"
 
-    binding = _content_binding(identity)
-    fp = f"sha256:{binding['bundle_sha256']}" if binding and binding.get("bundle_sha256") else ""
-    cellview = ":".join(
-        p for p in (str(identity.get("project_name") or ""), str(identity.get("design") or "")) if p
+    project_path = str(identity.get("project") or "")
+    project_name = str(
+        identity.get("project_name") or (Path(project_path).stem if project_path else "AEDT")
     )
-    groups = list(batch.get("groups") or [])
-    group_idx = len(groups)
-    gid_hash = hashlib.sha256((_utc_now() + cellview).encode()).hexdigest()[:8]
-    group = {
-        "group_id": f"grp_{group_idx + 1}_{gid_hash}",
-        "label": _group_label_for_index(group_idx),
-        "eda": "ansysem",
-        "workspace": str(identity.get("project") or ""),
-        "cellview": cellview,
-        "cellview_fingerprint": fp,
-        "selection": items,
-        "note": str(note or "").strip(),
-        "created_at": _utc_now(),
+    design_name = str(identity.get("design") or "")
+    design_or_cellview = design_name if design_name else project_name
+
+    raw_sel = identity.get("selection")
+    selection_list = _normalize_selection(raw_sel)
+    branch_items = [str(item) for item in (identity.get("branch_items") or []) if str(item)]
+
+    editor_val = identity.get("editor")
+    if not editor_val and isinstance(raw_sel, dict):
+        editor_val = raw_sel.get("editor")
+    editor = str(editor_val) if editor_val else None
+
+    raw_session = identity.get("session") if isinstance(identity.get("session"), dict) else {}
+    pid = raw_session.get("pid", identity.get("process_id"))
+    port = raw_session.get("port", identity.get("port"))
+    display = raw_session.get("display", identity.get("display"))
+    session_id = raw_session.get("session_id")
+    if not session_id and pid is not None and port is not None:
+        session_id = f"aedt-{int(pid)}-{int(port)}"
+    session = {
+        "pid": int(pid) if pid is not None else None,
+        "port": int(port) if port is not None else None,
+        "display": str(display) if display else None,
+        "session_id": str(session_id) if session_id else None,
     }
-    groups.append(group)
-    batch["groups"] = groups
-    batch["state"] = "dispatched" if dispatch else "staging"
-    batch["updated_at"] = _utc_now()
-    _write_private_json(target, batch)
-    return batch
 
-
-def _ensure_tcl_tk_env() -> None:
-    """Repair broken build-machine TCL_LIBRARY / TK_LIBRARY paths (e.g. Linux AEDT runpython)."""
-    if os.name == "nt":
-        return
-    tcl_env = os.environ.get("TCL_LIBRARY")
-    if not (tcl_env and Path(tcl_env, "init.tcl").is_file()):
-        for candidate in (
-            Path(sys.prefix) / "lib" / "tcl8.6",
-            Path(sys.base_prefix) / "lib" / "tcl8.6",
-            Path("/usr/share/tcl8.6"),
-            Path("/usr/lib64/tcl8.6"),
-            Path("/usr/lib/tcl8.6"),
-        ):
-            if (candidate / "init.tcl").is_file():
-                os.environ["TCL_LIBRARY"] = str(candidate)
-                break
-    if not (os.environ.get("TK_LIBRARY") and Path(os.environ["TK_LIBRARY"], "tk.tcl").is_file()):
-        for candidate in (
-            Path(sys.prefix) / "lib" / "tk8.6",
-            Path(sys.base_prefix) / "lib" / "tk8.6",
-            Path("/usr/share/tk8.6"),
-            Path("/usr/lib64/tk8.6"),
-            Path("/usr/lib/tk8.6"),
-        ):
-            if (candidate / "tk.tcl").is_file():
-                os.environ["TK_LIBRARY"] = str(candidate)
-                break
-
-
-def _show_zenity_staging_dialog(
-    *, label: str, summary: str, staged_n: int
-) -> dict[str, Any] | None:
-    """Linux GTK fallback via zenity when tkinter/Qt is unavailable on RHEL/Rocky."""
-    zenity = shutil.which("zenity")
-    if not zenity or not os.environ.get("DISPLAY"):
-        return None
-    safe_summary = summary.replace("_", "__")
-    cmd = [
-        zenity,
-        "--entry",
-        "--no-markup",
-        f"--title=EDA vNext · {label}（已暂存 {staged_n} 组）",
-        f"--text={label} · {safe_summary}\n输入批注后点击「提交全部」或「暂存本组继续选」：",
-        "--ok-label=提交全部",
-        "--cancel-label=取消",
-        "--extra-button=暂存本组",
-    ]
-    if staged_n > 0:
-        cmd.append("--extra-button=清空队列")
-    zenity_env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=zenity_env)
-    out = (proc.stdout or "").strip()
-    if proc.returncode == 0:
-        return {"action": "dispatch", "note": out}
-    if out == "清空队列":
-        return {"action": "clear", "note": ""}
-    if out.startswith("暂存本组"):
-        note = out[len("暂存本组") :].strip()
-        return {"action": "stage", "note": note}
-    return {"action": "cancel", "note": ""}
-
-
-def _show_aedt_staging_popover(
-    identity: dict[str, Any], *, staging_path: Path | None = None
-) -> dict[str, Any] | None:
-    """Cursor-anchored staging popover matching ADS Ctrl+Shift+A multi-group UX.
-
-    Uses tkinter (with TCL/TK env repair) and falls back cleanly to Linux zenity
-    when tk8.6 is absent (e.g. Rocky/RHEL Linux AEDT runpython).
-    """
-    cur_batch = _load_vnext_batch(staging_path)
-    staged_n = len(cur_batch.get("groups") or []) if cur_batch.get("state") == "staging" else 0
-    label = _group_label_for_index(staged_n)
-    sel = identity.get("selection") or {}
-    objs = sel.get("hierarchy") or sel.get("objects") or []
-    cellview = ":".join(
-        p for p in (str(identity.get("project_name") or ""), str(identity.get("design") or "")) if p
-    )
-    summary = (
-        f"{len(objs)} selected ({', '.join(str(x) for x in objs[:3])}) · {cellview}"
-        if objs
-        else f"active design · {cellview}"
-    )
-
-    outcome: dict[str, Any] = {"action": None, "note": ""}
-    tk_ok = False
-    try:
-        _ensure_tcl_tk_env()
-        import tkinter as tk
-        from tkinter import ttk
-
-        root = tk.Tk()
-        tk_ok = True
-    except Exception:
-        tk_ok = False
-
-    if tk_ok:
-        root.title(f"EDA vNext · {label}")
-        root.attributes("-topmost", True)
-        px, py = root.winfo_pointerxy()
-        root.geometry(f"430x190+{px + 14}+{py + 14}")
-        root.minsize(380, 175)
-
-        frame = ttk.Frame(root, padding=12)
-        frame.pack(fill="both", expand=True)
-
-        hdr = ttk.Frame(frame)
-        hdr.pack(fill="x", pady=(0, 6))
-        ttk.Label(hdr, text=f"{label} · {summary}", wraplength=320).pack(side="left", anchor="w")
-        ttk.Label(hdr, text=f"已暂存 {staged_n} 组").pack(side="right", anchor="e")
-
-        text = tk.Text(frame, height=4, wrap="word")
-        text.pack(fill="both", expand=True, pady=(0, 8))
-        text.focus_set()
-
-        def _finish(act: str) -> None:
-            outcome["action"] = act
-            outcome["note"] = text.get("1.0", "end").strip()
-            root.destroy()
-
-        def _on_key(ev: Any) -> str | None:
-            if ev.keysym == "Escape":
-                _finish("cancel")
-                return "break"
-            if ev.keysym in ("Return", "KP_Enter"):
-                if ev.state & 0x4:  # Control
-                    _finish("dispatch")
-                    return "break"
-                if ev.state & 0x1:  # Shift -> newline
-                    return None
-                _finish("stage")
-                return "break"
-            return None
-
-        text.bind("<KeyPress>", _on_key)
-
-        btns = ttk.Frame(frame)
-        btns.pack(fill="x")
-        if staged_n > 0:
-            ttk.Button(btns, text="清空队列", command=lambda: _finish("clear")).pack(side="left")
-        ttk.Button(btns, text="提交全部 (Ctrl+Enter)", command=lambda: _finish("dispatch")).pack(
-            side="right"
-        )
-        ttk.Button(btns, text="暂存本组 (Enter)", command=lambda: _finish("stage")).pack(
-            side="right", padx=6
-        )
-        ttk.Button(btns, text="取消 (Esc)", command=lambda: _finish("cancel")).pack(side="right")
-
-        root.mainloop()
+    display_target = project_name if scope == "project" else (design_name or project_name)
+    if scope == "selection" and selection_list:
+        names = [item["name"] for item in selection_list]
+        summary = ",".join(names) if len(names) <= 3 else f"{names[0]},{names[1]} +{len(names) - 2}"
+        label = f"{eda_head} · {display_target} · {summary}"
+    elif scope == "branch":
+        branch_name = str(identity.get("branch") or "")
+        if not branch_name and isinstance(raw_sel, dict):
+            path_parts = raw_sel.get("path") or []
+            if path_parts:
+                branch_name = str(path_parts[-1])
+        branch_name = branch_name or "Branch"
+        label = f"{eda_head} · {display_target} · {branch_name}"
     else:
-        fallback = _show_zenity_staging_dialog(label=label, summary=summary, staged_n=staged_n)
-        # No interactive GUI toolkit available: safely stage & dispatch with clipboard summary
-        outcome = fallback if fallback is not None else {"action": "dispatch", "note": ""}
+        label = f"{eda_head} · {display_target}"
+    label = _sanitize_label(label)
+    markdown = f"[{label}]({uri})"
 
-    act = outcome["action"]
-    if act == "clear":
-        return stage_selection_to_vnext(identity, clear=True, staging_path=staging_path)
-    if act == "stage":
-        return stage_selection_to_vnext(
-            identity, note=outcome["note"], dispatch=False, staging_path=staging_path
-        )
-    if act == "dispatch":
-        batch = stage_selection_to_vnext(
-            identity, note=outcome["note"], dispatch=True, staging_path=staging_path
-        )
-        clip = format_vnext_batch_clipboard(batch)
-        if clip:
-            with suppress(Exception):
-                _copy_text(clip)
-        return batch
-    return None
-
-
-def stage_context(
-    *, show_popover: bool = True, note: str = "", dispatch: bool = False
-) -> dict[str, Any] | None:
-    identity = _desktop_identity()
-    identity = _choose_tree_item(identity)
-    if identity is None:
-        return None
-    store_context(identity, make_current=False)
-    if show_popover:
-        return _show_aedt_staging_popover(identity)
-    batch = stage_selection_to_vnext(identity, note=note, dispatch=dispatch)
-    if dispatch:
-        clip = format_vnext_batch_clipboard(batch)
-        if clip:
-            with suppress(Exception):
-                _copy_text(clip)
-    return batch
-
-
-def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
-            stream.write("\n")
-        with suppress(OSError):
-            os.chmod(temporary_name, 0o600)
-        os.replace(temporary_name, path)
-    finally:
-        if os.path.exists(temporary_name):
-            os.unlink(temporary_name)
-
-
-def _desktop_identity(*, scope: str = "auto") -> dict[str, Any]:
-    if not all(
-        os.environ.get(name)
-        for name in ("PYAEDT_DESKTOP_VERSION", "PYAEDT_PROCESS_ID", "PYAEDT_DESKTOP_PORT")
-    ):
-        raise RuntimeError("Run this action from the exact AEDT session's menu or Automation tab.")
-    import ansys.aedt.core
-    from ansys.aedt.core.extensions.misc import get_aedt_version, get_port, get_process_id
-
-    version = get_aedt_version()
-    port = get_port()
-    process_id = get_process_id()
-    snapshot = os.environ.pop("ANSYSEM_CONTEXT_CAPTURE", None)
-    if snapshot:
-        identity = json.loads(snapshot)
-        if (identity.get("process_id"), identity.get("port"), identity.get("version")) != (
-            process_id,
-            port,
-            version,
-        ):
-            raise RuntimeError("The menu selection belongs to a different AEDT session.")
-    else:
-        from .aedt_addin_assets.native_selection import capture
-
-        desktop = ansys.aedt.core.Desktop(
-            new_desktop=False,
-            version=version,
-            port=port,
-            aedt_process_id=process_id,
-            close_on_exit=False,
-        )
-        try:
-            identity = capture(desktop.odesktop, scope)
-        finally:
-            desktop.release_desktop(close_projects=False, close_on_exit=False)
-    identity["profile"] = os.environ.get("ANSYSEM_CONTEXT_PROFILE") or load_config().get(
-        "default_profile"
-    )
-    return identity
-
-
-def _choose_tree_item(identity: dict[str, Any]) -> dict[str, Any] | None:
-    choices = identity.pop("pending_tree_choices", None)
-    if choices is None:
-        return identity
-    import tkinter as tk
-    from tkinter import ttk
-
-    root = tk.Tk()
-    root.title("Copy Agent Context")
-    root.geometry("620x360")
-    root.minsize(440, 240)
-    frame = ttk.Frame(root, padding=16)
-    frame.pack(fill="both", expand=True)
-    branch = " / ".join(identity["selection"]["path"])
-    ttk.Label(frame, text=branch, wraplength=570).pack(anchor="w")
-    ttk.Label(frame, text="Choose items to copy (click to select or deselect):").pack(
-        anchor="w", pady=(12, 6)
-    )
-    items = tk.Listbox(frame, selectmode=tk.MULTIPLE, exportselection=False, activestyle="dotbox")
-    for choice in choices:
-        base_depth = len(identity["selection"]["path"])
-        items.insert("end", " / ".join(choice["path"][base_depth:]))
-    items.pack(fill="both", expand=True)
-    selected = []
-
-    def accept(_event=None):
-        indexes = items.curselection()
-        if indexes:
-            selected.extend(choices[index] for index in indexes)
-            root.destroy()
-
-    buttons = ttk.Frame(frame)
-    buttons.pack(fill="x", pady=(12, 0))
-    ttk.Button(buttons, text="Select all", command=lambda: items.selection_set(0, "end")).pack(
-        side="left"
-    )
-    ttk.Button(buttons, text="Clear", command=lambda: items.selection_clear(0, "end")).pack(
-        side="left", padx=8
-    )
-    ttk.Button(buttons, text="Cancel", command=root.destroy).pack(side="right")
-    ttk.Button(buttons, text="Copy", command=accept).pack(side="right", padx=8)
-    root.bind("<Return>", accept)
-    root.bind("<Escape>", lambda _event: root.destroy())
-    root.mainloop()
-    if not selected:
-        return None
-    return _apply_tree_selection(identity, selected)
-
-
-def _apply_tree_selection(
-    identity: dict[str, Any], selected: list[dict[str, Any]]
-) -> dict[str, Any]:
-    if not selected:
-        raise ValueError("Select at least one item to copy.")
-    _verify_tree_items(identity, [choice["path"] for choice in selected])
-    identity["selection"]["items"] = [
-        {"name": choice["name"], "path": list(choice["path"])} for choice in selected
-    ]
-    # Preserve the original single-item fields; multi-item path denotes the branch.
-    if len(selected) == 1:
-        identity["selection"]["path"] = list(selected[0]["path"])
-        identity["selection"]["name"] = selected[0]["name"]
-    identity["selection"]["chosen_by"] = "user"
-    return identity
-
-
-def _verify_tree_items(identity: dict[str, Any], paths: list[list[str]]) -> None:
-    """Recheck every chosen path in one session before copying any of them."""
-    import ansys.aedt.core
-
-    desktop = ansys.aedt.core.Desktop(
-        new_desktop=False,
-        version=identity["version"],
-        port=identity["port"],
-        aedt_process_id=identity["process_id"],
-        close_on_exit=False,
-    )
-    try:
-        project = next(
-            p
-            for p in desktop.odesktop.GetProjects()
-            if str(p.GetName()) == identity["project_name"]
-        )
-        actual_path = Path(str(project.GetPath())) / f"{identity['project_name']}.aedt"
-        if actual_path.resolve() != Path(identity["project"]).resolve():
-            raise ValueError("The selected project path has changed; copy its context again.")
-        owner = project
-        if identity.get("design"):
-            owner = next(
-                d
-                for d in project.GetDesigns()
-                if str(d.GetName()).split(";")[-1] == identity["design"]
-            )
-        for path in paths:
-            node = owner
-            for name in path[2:]:
-                if name not in list(node.GetChildNames()):
-                    raise ValueError("The selected item has changed; copy its context again.")
-                node = node.GetChildObject(name)
-    finally:
-        desktop.release_desktop(close_projects=False, close_on_exit=False)
-
-
-def _content_binding(identity: dict[str, Any]) -> dict[str, Any] | None:
-    if not identity.get("design") or not identity.get("project"):
-        return None
-    project = Path(str(identity["project"])).expanduser().resolve()
-    try:
-        summary = bundle_content_summary(project)
-        revision = bundle_state_revision(project)
-    except (OSError, ValueError):
-        return None
     return {
-        "schema_version": 1,
-        "resource_kind": "aedt-project",
-        "bundle_sha256": summary["bundle_sha256"],
-        "state_revision": revision,
-        "project_name": str(identity["project_name"]),
-        "design": str(identity["design"]),
-        "version": identity.get("version"),
-        "profile": identity.get("profile"),
-        "display": identity.get("display"),
+        "schema": CONTEXT_REF_SCHEMA,
+        "id": cid,
+        "uri": uri,
+        "label": label,
+        "markdown": markdown,
+        "eda": eda_code,
+        "eda_version": str(identity.get("version") or ""),
+        "hostname": hostname,
+        "captured_at": str(identity.get("captured_at") or _utc_now()),
+        "scope": scope,
+        "workspace_or_project": project_path,
+        "design_or_cellview": design_or_cellview,
+        "editor": editor,
+        "session": session,
+        "selection": selection_list,
+        "branch_items": branch_items,
+        "bbox_uu": identity.get("bbox_uu"),
+        "revision": _fast_stat_revision(project_path),
     }
+
+
+def _write_atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.parent / f"{path.name}.tmp.{os.getpid()}"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            with suppress(OSError):
+                tmp.unlink()
+
+
+def _prune_contexts_if_needed(root: Path) -> int:
+    entries: list[tuple[int, Path]] = []
+    for item in root.iterdir():
+        if not item.is_file() or item.suffix != ".json":
+            continue
+        if not CONTEXT_ID_RE.fullmatch(item.stem):
+            continue
+        with suppress(OSError):
+            entries.append((item.stat().st_mtime_ns, item))
+    if len(entries) <= CONTEXT_RETENTION_PRUNE_THRESHOLD:
+        return 0
+    entries.sort(key=lambda pair: (pair[0], pair[1].name))
+    to_remove = len(entries) - CONTEXT_RETENTION_KEEP
+    removed = 0
+    for _, target in entries[:to_remove]:
+        with suppress(OSError):
+            target.unlink()
+            removed += 1
+    return removed
 
 
 def store_context(
     identity: dict[str, Any],
     *,
-    connection_id: str | None = None,
-    make_current: bool = False,
-) -> str:
-    from eda_bridge_runtime import EDAContext, capability_digest, stable_origin_id
-
-    stable = json.dumps(
-        {
-            "process_id": identity.get("process_id"),
-            "project": identity["project"],
-            "design": identity["design"],
-            "port": identity.get("port"),
-            "target_kind": identity.get("target_kind", "design"),
-            "selection": identity.get("selection", {}),
-        },
-        sort_keys=True,
-    )
-    context_id = "ctx_" + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:20]
-    root = _context_root()
-    path = root / f"{context_id}.json"
-    generation = 1
-    if path.is_file():
-        try:
-            generation = int(json.loads(path.read_text(encoding="utf-8"))["generation"]) + 1
-        except (OSError, ValueError, KeyError, TypeError):
-            generation = 1
-    record = {
-        "schema_version": 1,
-        "context_id": context_id,
-        "generation": generation,
-        "captured_at": identity.get("captured_at") or _utc_now(),
-        "target": identity,
-    }
-    binding = _content_binding(identity)
-    if binding is not None:
-        record["binding"] = binding
-    _write_private_json(path, record)
-    if make_current:
-        _write_private_json(root / "active.json", record)
-    locator = {"context_id": context_id}
-    if connection_id:
-        locator["connection_id"] = connection_id
-    capability_states = {name: "available" for name in ("inspect", "edit", "simulate")}
-    process_id = identity.get("process_id")
-    port = identity.get("port")
-    live = process_id is not None
-    token = EDAContext(
-        eda="ansys-electronics-desktop",
-        target_kind=identity.get("target_kind", "design"),
-        locator=locator,
-        display_name=" / ".join(identity.get("selection", {}).get("path", []))
-        or ":".join(filter(None, (identity["project_name"], identity.get("design")))),
-        generation=generation,
-        capabilities_hint=tuple(capability_states),
-        origin={"origin_id": stable_origin_id("ansys-electronics-desktop")},
-        session={
-            "session_id": f"aedt-{process_id}-{port}" if live else None,
-            "display": identity.get("display"),
-            "process_id": process_id,
-            "port": port,
-            "profile": identity.get("profile"),
-            "state": "live" if live else "closed",
-        },
-        target={
-            "project_name": identity["project_name"],
-            "design": identity["design"],
-            "version": identity.get("version"),
-        },
-        selection=identity.get("selection", {}),
-        capabilities={
-            "states": capability_states,
-            "digest": capability_digest(capability_states),
-        },
-        freshness={
-            "scope": "live" if live else "durable",
-            "generation": generation,
-            "captured_at": record["captured_at"],
-            "state": "captured-live" if live else "reopenable",
-            "expires_on": "session-restart" if live else None,
-        },
-    ).encode()
-    return token
+    host_tag: str | None = None,
+) -> dict[str, Any]:
+    """Mint a 6-char hex context ref, persist atomically, and lazy-prune the ring."""
+    root = contexts_dir(ensure=True)
+    ref_id = secrets.token_hex(3)
+    for _ in range(8):
+        if not (root / f"{ref_id}.json").exists():
+            break
+        ref_id = secrets.token_hex(3)
+    record = build_context_ref(identity, ref_id=ref_id, host_tag=host_tag)
+    _write_atomic_json(root / f"{ref_id}.json", record)
+    _prune_contexts_if_needed(root)
+    return record
 
 
-def capture_context(*, make_current: bool = False, copy_to_clipboard: bool = True) -> str | None:
-    identity = _desktop_identity(scope="design") if make_current else _desktop_identity()
-    identity = _choose_tree_item(identity)
-    if identity is None:
+def load_context_ref(raw_id: str) -> dict[str, Any] | None:
+    cid = normalize_context_id(raw_id)
+    if cid is None:
         return None
-    token = store_context(identity, make_current=make_current)
-    if copy_to_clipboard:
-        _copy_text(token)
-        action = "selected and copied" if make_current else "copied"
-        label = " / ".join(identity.get("selection", {}).get("path", []))
-        if identity.get("target_kind") == "selection":
-            label += "\n" + ", ".join(identity["selection"]["hierarchy"])
-        _show_message(
-            "EDA Agent Context", f"{label or identity['project_name']}\nContext {action}."
-        )
-    return token
-
-
-def connection_status() -> dict[str, Any]:
-    runtime = agent_home() / "runtime"
-    active_path = runtime / "contexts" / "active.json"
-    active = None
-    if active_path.is_file():
-        try:
-            record = json.loads(active_path.read_text(encoding="utf-8"))
-            active = {
-                "project_name": record["target"].get("project_name"),
-                "design": record["target"].get("design"),
-                "captured_at": record.get("captured_at"),
-            }
-        except (OSError, ValueError, KeyError, TypeError):
-            active = None
-    counts: dict[str, int] = {}
-    jobs = runtime / "jobs.sqlite3"
-    if jobs.is_file():
-        try:
-            connection = sqlite3.connect(f"file:{jobs}?mode=ro", uri=True)
-            counts = {
-                state: count
-                for state, count in connection.execute(
-                    "SELECT state, COUNT(*) FROM jobs GROUP BY state"
-                )
-            }
-            connection.close()
-        except sqlite3.Error:
-            counts = {"unavailable": 1}
-    status = {"runtime_installed": _runtime_available(), "active_context": active, "jobs": counts}
-    lines = [
-        f"Runtime installed: {'yes' if status['runtime_installed'] else 'no'}",
-        f"Current design: {active['project_name']}:{active['design']}"
-        if active
-        else "Current design: none",
-        "Jobs: " + (", ".join(f"{key}={value}" for key, value in sorted(counts.items())) or "none"),
-    ]
-    _show_message("EDA Agent Connection Status", "\n".join(lines))
-    return status
-
-
-def _runtime_available() -> bool:
+    path = contexts_dir(ensure=False) / f"{cid}.json"
+    if not path.is_file():
+        return None
     try:
-        import eda_bridge_runtime  # noqa: F401
-    except ImportError:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def list_context_refs(*, limit: int = 20) -> list[dict[str, Any]]:
+    root = contexts_dir(ensure=False)
+    if not root.is_dir():
+        return []
+    bounded = max(1, min(int(limit), CONTEXT_RETENTION_KEEP))
+    candidates: list[tuple[int, Path]] = []
+    for item in root.iterdir():
+        if not item.is_file() or item.suffix != ".json":
+            continue
+        if not CONTEXT_ID_RE.fullmatch(item.stem):
+            continue
+        with suppress(OSError):
+            candidates.append((item.stat().st_mtime_ns, item))
+    candidates.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+    records: list[dict[str, Any]] = []
+    for _, path in candidates:
+        if len(records) >= bounded:
+            break
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded, dict) and loaded.get("schema") == CONTEXT_REF_SCHEMA:
+            records.append(loaded)
+    records.sort(key=lambda item: str(item.get("captured_at") or ""), reverse=True)
+    return records[:bounded]
+
+
+def _desktop_identity(*, scope: str = "auto") -> dict[str, Any]:
+    """IronPython-first identity capture: zero ansys.aedt.core import when snapshot is provided."""
+    snapshot = os.environ.pop("ANSYSEM_CONTEXT_CAPTURE", None)
+    if snapshot:
+        identity = json.loads(snapshot)
+        if not isinstance(identity, dict):
+            raise RuntimeError("Invalid AEDT capture snapshot.")
+        env_pid = os.environ.get("PYAEDT_PROCESS_ID")
+        env_port = os.environ.get("PYAEDT_DESKTOP_PORT")
+        sess = identity.get("session") if isinstance(identity.get("session"), dict) else {}
+        cap_pid = sess.get("pid", identity.get("process_id"))
+        cap_port = sess.get("port", identity.get("port"))
+        if (
+            env_pid
+            and cap_pid is not None
+            and int(env_pid) != int(cap_pid)
+            or env_port
+            and cap_port is not None
+            and int(env_port) != int(cap_port)
+        ):
+            raise RuntimeError("The menu selection belongs to a different AEDT session.")
+        return identity
+
+    if not all(
+        os.environ.get(name)
+        for name in ("PYAEDT_DESKTOP_VERSION", "PYAEDT_PROCESS_ID", "PYAEDT_DESKTOP_PORT")
+    ):
+        raise RuntimeError("Run this action from the exact AEDT session's menu or Automation tab.")
+
+    import ansys.aedt.core
+    from ansys.aedt.core.extensions.misc import get_aedt_version, get_port, get_process_id
+
+    from .aedt_addin_assets.native_selection import capture
+
+    version = get_aedt_version()
+    port = get_port()
+    process_id = get_process_id()
+    desktop = ansys.aedt.core.Desktop(
+        new_desktop=False,
+        version=version,
+        port=port,
+        aedt_process_id=process_id,
+        close_on_exit=False,
+    )
+    try:
+        return capture(desktop.odesktop, scope)
+    finally:
+        desktop.release_desktop(close_projects=False, close_on_exit=False)
+
+
+def _copy_windows_clipboard(text: str) -> bool:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        cf_unicodetext = 13
+        gmem_moveable = 0x0002
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = wintypes.LPVOID
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+
+        data = (text + "\0").encode("utf-16-le")
+        if not user32.OpenClipboard(None):
+            return False
+        hmem = None
+        try:
+            user32.EmptyClipboard()
+            hmem = kernel32.GlobalAlloc(gmem_moveable, len(data))
+            if not hmem:
+                return False
+            ptr = kernel32.GlobalLock(hmem)
+            if not ptr:
+                kernel32.GlobalFree(hmem)
+                return False
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                kernel32.GlobalUnlock(hmem)
+            if not user32.SetClipboardData(cf_unicodetext, hmem):
+                kernel32.GlobalFree(hmem)
+                return False
+            hmem = None
+            return True
+        finally:
+            user32.CloseClipboard()
+    except Exception:
         return False
-    return True
 
 
 def _copy_text(text: str) -> None:
     if os.name != "nt":
-        # X11 owns clipboard data in a live process. Destroying a Tk root here
-        # loses the selection as soon as the button script exits.
+        xclip = shutil.which("xclip")
+        if xclip and os.environ.get("DISPLAY"):
+            try:
+                subprocess.run(
+                    [xclip, "-selection", "clipboard"],
+                    input=text.encode("utf-8"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=True,
+                )
+                return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # Fallback: X11 owns clipboard data in a live process; clipboard_owner holds it.
         import select
-        import subprocess
-        import sys
 
         process = subprocess.Popen(
             [sys.executable, "-m", "ansysem_agent_bridge.clipboard_owner"],
@@ -689,6 +440,7 @@ def _copy_text(text: str) -> None:
             start_new_session=True,
         )
         try:
+            assert process.stdin is not None and process.stdout is not None
             process.stdin.write(text)
             process.stdin.close()
             ready, _, _ = select.select([process.stdout], [], [], 10)
@@ -698,7 +450,11 @@ def _copy_text(text: str) -> None:
             process.terminate()
             raise
         finally:
-            process.stdout.close()
+            if process.stdout is not None:
+                process.stdout.close()
+        return
+
+    if _copy_windows_clipboard(text):
         return
     import tkinter
 
@@ -710,30 +466,22 @@ def _copy_text(text: str) -> None:
     root.destroy()
 
 
-def _show_message(title: str, message: str) -> None:
-    try:
-        import tkinter
-        from tkinter import messagebox
-
-        root = tkinter.Tk()
-        root.withdraw()
-        try:
-            messagebox.showinfo(title, message, parent=root)
-        finally:
-            root.destroy()
-    except Exception:
-        print(f"{title}: {message}")
+def capture_context(
+    *,
+    copy_to_clipboard: bool = True,
+    scope: str = "auto",
+    host_tag: str | None = None,
+) -> dict[str, Any]:
+    """Capture active AEDT selection/design/branch, save context-ref/v1, and copy markdown."""
+    identity = _desktop_identity(scope=scope)
+    record = store_context(identity, host_tag=host_tag)
+    if copy_to_clipboard:
+        _copy_text(record["markdown"])
+    return record
 
 
 def _prepare_button_process(action: str) -> None:
-    """Use the registered Python profile before loading AEDT or desktop libraries.
-
-    AEDT's toolkit launcher exports its bundled Tcl paths and loader paths.
-    Those paths do not describe the independently installed Bridge interpreter.
-    """
-    import subprocess
-    import sys
-
+    """Use the registered Python profile when invoked via PyAEDT's fallback launcher."""
     if os.environ.get("ANSYSEM_CONTEXT_BOOTSTRAPPED") == "1":
         if os.environ.get("ANSYSEM_CONTEXT_DISPLAY"):
             os.environ["DISPLAY"] = os.environ["ANSYSEM_CONTEXT_DISPLAY"]
@@ -754,8 +502,6 @@ def _prepare_button_process(action: str) -> None:
             os.environ["ANSYSEM_CONTEXT_DISPLAY"] = os.environ["DISPLAY"]
         for name in ("TCL_LIBRARY", "TK_LIBRARY", "TKPATH"):
             os.environ.pop(name, None)
-        # Standalone Python's copied venv launcher can lose its relative loader
-        # path to Tcl/Tk. Use this interpreter's own library directory.
         library = str(Path(sys.base_prefix) / "lib")
         existing = os.environ.get("LD_LIBRARY_PATH", "")
         os.environ["LD_LIBRARY_PATH"] = library + (os.pathsep + existing if existing else "")
@@ -764,7 +510,6 @@ def _prepare_button_process(action: str) -> None:
         from .profiles import ensure_profile_process
 
         os.environ["ANSYSEM_CONTEXT_PROFILE"] = profile
-        # AEDT may inherit the marker, then replace its loader paths at startup.
         os.environ.pop("ANSYSEM_ACTIVE_PROFILE", None)
         ensure_profile_process(profile, [action], module="ansysem_agent_bridge.aedt_context_tool")
     else:
@@ -774,20 +519,14 @@ def _prepare_button_process(action: str) -> None:
         os.execve(sys.executable, arguments, os.environ.copy())
 
 
-def main(action: str) -> Any:
+def main(action: str = "copy") -> dict[str, Any]:
     _prepare_button_process(action)
-    if action == "stage":
-        return stage_context(show_popover=True)
-    if action == "copy":
-        return capture_context()
-    if action == "use-current":
-        return capture_context(make_current=True)
-    if action == "status":
-        return connection_status()
-    raise ValueError(f"unsupported context action: {action}")
+    if action != "copy":
+        raise ValueError(f"unsupported context action: {action}")
+    record = capture_context()
+    print(record["markdown"])
+    return record
 
 
 if __name__ == "__main__":
-    import sys
-
-    main(sys.argv[1])
+    main(sys.argv[1] if len(sys.argv) > 1 else "copy")

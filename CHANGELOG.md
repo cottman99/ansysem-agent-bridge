@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0a1 - 2026-12-05
+
+- Upgrade to Protocol v2 (`eda-bridge.protocol/v2`, `eda-runtime.handshake/v2`) with the 13 canonical bridge operations (`bridge.info`, `context.list`, `context.get`, `docs.status`, `docs.query`, `docs.get`, `docs.symbol`, `job.status`, `job.cancel`, `eda.inspect`, `eda.live_patch`, `eda.copy_solve`, `eda.rollback`) and flat response payloads.
+- Replace the multi-button desktop UI with a single IronPython-first **`Copy for AI`** action (~15–50 ms, zero `ansys.aedt.core` cold import, stat-only revision, zero modal popups, direct tree `/Item` `branch_items` JSON capture) persisting atomic `eda.context-ref/v1` records (`~/.ansysem-agent/contexts/<id>.json`, 200-entry ring buffer) and copying short Markdown links (`[HFSS@host · Design · Object](eda://c/<id>)`).
+- Harden additive `RightClickMenu.xml` installation with AEDT's 100-entry custom-menu guard and automatic upgrade pruning of stale Automation tab buttons, legacy toolkit directories, and removed helper scripts.
+- Add first-class standalone 3D HFSS `.aedt` (`ansys.pyaedt.hfss`) and generic AEDT (`ansys.pyaedt.desktop`) `copy_solve` parity alongside `.aedt` + `.aedb` HFSS 3D Layout (`ansys.pyaedt.hfss3dlayout`) and offline `.aedb` (`ansys.pyedb`), with `.prof`/`profile.txt` + `progress.json` progress tailing, clean cancel & isolated PID-tree reaping, and exact captured `(pid, port)` live session targeting.
+- Expose version-matched local documentation search and AST SDK symbol lookup across installed `pyaedt`, `pyedb`, and built-in `AnsysCopySolveHelpers`.
+- Remove deprecated pre-v0.5 desktop popovers, hotkey daemons, multi-button staging workflows, and legacy pre-v2 operation/workspace/experience modules.
+- Require `eda-bridge-runtime>=0.5.0a1,<0.6`; upgrade Runtime and Bridge packages together.
+
 ## 0.4.0a1 - 2026-12-04
 
 - Add vNext `inspect`, `live_patch` (with `aedt_undo` and atomic `branch_name` rollback), and detached `copy_solve` execution with solver progress tracking.

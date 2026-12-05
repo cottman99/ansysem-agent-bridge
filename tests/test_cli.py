@@ -1,91 +1,44 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import ansysem_agent_bridge.cli as cli_module
-from ansysem_agent_bridge.cli import _exit_code, main
+from ansysem_agent_bridge.cli import _exit_code, build_parser, main
 
 
-def test_project_inspect_cli(tmp_path: Path, capsys) -> None:
-    project = tmp_path / "synthetic.aedt"
-    project.write_text("synthetic", encoding="utf-8")
-    aedb = tmp_path / "synthetic.aedb"
-    aedb.mkdir()
-    (aedb / "edb.def").write_text("synthetic", encoding="utf-8")
-    code = main(["project", "inspect", "--project", str(project), "--redact-paths"])
-    payload = json.loads(capsys.readouterr().out)
-    assert code == 0
-    assert payload["result"]["bundle_complete"] is True
-    assert payload["result"]["project"] == "synthetic.aedt"
-
-
-def test_cli_error_is_structured(tmp_path: Path, capsys) -> None:
-    code = main(["project", "inspect", "--project", str(tmp_path / "missing.aedt")])
-    payload = json.loads(capsys.readouterr().out)
-    assert code == 1
-    assert payload["status"] == "blocked"
-    assert payload["result"]["reason"] == "project_missing"
+def test_pruned_cli_exposes_only_kept_subcommands() -> None:
+    parser = build_parser()
+    subparsers_action = next(
+        action
+        for action in parser._actions
+        if isinstance(action, cli_module.argparse._SubParsersAction)
+    )
+    assert set(subparsers_action.choices) == {
+        "doctor",
+        "setup",
+        "instances",
+        "profiles",
+        "docs",
+        "skill",
+        "runtime",
+        "context-addin",
+    }
+    for removed in ("project", "capabilities", "runtime-snapshot", "layout", "model"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([removed])
 
 
 def test_non_success_json_status_never_has_zero_exit_code() -> None:
     for status in ("attention_required", "blocked", "failed", "partial", "error"):
         assert _exit_code({"status": status}) == 1
-    for status in ("ready", "passed", "preserved", "removed"):
+    for status in ("ready", "passed", "completed", "accepted", "preserved", "removed"):
         assert _exit_code({"status": status}) == 0
-
-
-def test_workspace_cli_begin_status_and_abort(tmp_path: Path, capsys) -> None:
-    source = tmp_path / "source.aedt"
-    source.write_text("source", encoding="utf-8")
-    aedb = source.with_suffix(".aedb")
-    aedb.mkdir()
-    (aedb / "edb.def").write_text("definition", encoding="utf-8")
-    workspace = tmp_path / "candidate-workspace"
-    common = ["--profile", "synthetic", "model", "workspace"]
-
-    code = main(
-        [
-            *common,
-            "begin",
-            "--source",
-            str(source),
-            "--workspace",
-            str(workspace),
-            "--adapter",
-            "hfss3dlayout.native/v1",
-            "--version",
-            "2026.1",
-            "--design",
-            "Layout1",
-        ]
-    )
-    begun = json.loads(capsys.readouterr().out)
-    assert code == 0
-    revision = begun["readback"]["workspace_revision"]
-
-    assert main(["model", "workspace", "status", "--workspace", str(workspace)]) == 0
-    status = json.loads(capsys.readouterr().out)
-    assert status["readback"]["workspace_status"] == "draft"
-
-    assert (
-        main(
-            [
-                "model",
-                "workspace",
-                "abort",
-                "--workspace",
-                str(workspace),
-                "--expected-revision",
-                revision,
-            ]
-        )
-        == 0
-    )
-    aborted = json.loads(capsys.readouterr().out)
-    assert aborted["readback"]["candidate_removed"] is True
 
 
 def test_vendor_stdout_is_routed_away_from_json_contract(monkeypatch, capsys) -> None:
     def noisy_dispatch(args):
+        del args
         print("vendor progress")
         return {"status": "ready", "result": {"ok": True}}
 
@@ -98,7 +51,7 @@ def test_vendor_stdout_is_routed_away_from_json_contract(monkeypatch, capsys) ->
     assert "vendor progress" in captured.err
 
 
-def test_setup_installs_context_addin_by_default_and_can_skip(tmp_path, monkeypatch):
+def test_setup_installs_context_addin_by_default_and_can_skip(tmp_path: Path, monkeypatch) -> None:
     from ansysem_agent_bridge import context_addin
 
     calls = []
@@ -107,7 +60,7 @@ def test_setup_installs_context_addin_by_default_and_can_skip(tmp_path, monkeypa
         "install",
         lambda *args, **kwargs: calls.append(kwargs) or {"status": "ready"},
     )
-    parser = cli_module.build_parser()
+    parser = build_parser()
     args = parser.parse_args(
         ["setup", "--aedt-root", str(tmp_path), "--version", "2026.1", "--skip-skill"]
     )
@@ -117,3 +70,29 @@ def test_setup_installs_context_addin_by_default_and_can_skip(tmp_path, monkeypa
     args.skip_context_addin = True
     assert cli_module._setup(args)["context_addin"]["status"] == "skipped"
     assert len(calls) == 1
+
+
+def test_cli_runtime_execute_runs_protocol_v2_request(tmp_path: Path, capsys) -> None:
+    req_file = tmp_path / "req.json"
+    req_file.write_text(
+        json.dumps(
+            {
+                "protocol": "eda-runtime.request/v2",
+                "request_id": "req_cli_1",
+                "operation": "context.list",
+                "target": {},
+                "payload": {"limit": 5},
+                "timeout_seconds": 15,
+                "idempotency_key": None,
+                "created_at": "2026-12-05T08:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    code = main(["runtime", "execute", "--request", str(req_file)])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["protocol"] == "eda-runtime.response/v2"
+    assert payload["ok"] is True
+    assert payload["status"] == "completed"
+    assert payload["data"] == {"contexts": [], "latest_id": None}

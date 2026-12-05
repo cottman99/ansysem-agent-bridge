@@ -1,91 +1,93 @@
-"""Durable-job adapter between EDA Runtime and Ansys Electronics Desktop."""
+"""Protocol v2 durable adapter between EDA Bridge Runtime and Ansys Electronics Desktop."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from copy import deepcopy
+import uuid
+from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-from eda_bridge_runtime.service import DurableService
+from eda_bridge_runtime.cancellation import cancellation_scope, progress_scope
+from eda_bridge_runtime.errors import ExecutionError, error_facts
+from eda_bridge_runtime.lease import LeaseStore
+from eda_bridge_runtime.redaction import redact
 
 from . import __version__
-from .aedt_context_tool import store_context
-from .capabilities import capability_map
+from .aedt_context_tool import (
+    list_context_refs,
+    load_context_ref,
+    normalize_context_id,
+)
 from .config import agent_home
 from .discovery import discover_installations, select_installation
 from .docs_backend import docs_status, get_doc, query_docs
-from .experience_shortcuts import (
-    compiled_shortcut_binding,
-    get_asset,
-    list_assets,
-    shortcut_receipt,
-    shortcut_state,
-    validate_shortcut,
-)
-from .layout_build import execute_layout_build_plan
-from .layout_solve import execute_layout_solve_plan
-from .live_patch import apply_live_patch, finalize_live_design
-from .live_probe import live_hfss3dlayout_probe
+from .docs_ingest import _pid_is_alive, discover_docs_root
+from .native_backends import BACKENDS
 from .native_program import execute_native_program
-from .operations import export_layout_image
-from .project_bundle import bundle_state_revision, inspect_project_bundle
-from .project_create import create_hfss3dlayout_project
-from .runtime import runtime_snapshot
-from .session_lifecycle import (
-    authorize_owned_aedt_session,
-    release_owned_aedt_session,
+
+HANDSHAKE_PROTOCOL = "eda-runtime.handshake/v2"
+REQUEST_PROTOCOL = "eda-runtime.request/v2"
+RESPONSE_PROTOCOL = "eda-runtime.response/v2"
+PROTOCOL_VERSION = 2
+BRIDGE_NAME = "ansysem"
+
+FAST_OPS: tuple[str, ...] = (
+    "bridge.info",
+    "context.list",
+    "context.get",
+    "docs.status",
+    "docs.query",
+    "docs.get",
+    "docs.symbol",
+    "job.status",
+    "job.cancel",
 )
-from .transaction import execute_operation_plan
-from .workspace import (
-    abort_workspace,
-    begin_workspace,
-    promote_workspace,
-    reconcile_workspace,
-    rollback_workspace,
-    workspace_status,
+EXEC_OPS: tuple[str, ...] = (
+    "eda.inspect",
+    "eda.live_patch",
+    "eda.copy_solve",
+    "eda.rollback",
 )
+CANONICAL_OPS: frozenset[str] = frozenset(FAST_OPS + EXEC_OPS)
+
+_DESIGN_BLOCK_RE = re.compile(
+    r"\$begin\s+'(HFSSModel|PlanarEMCircuit|HFSS3DLayout|Maxwell3DModel|Maxwell2DModel|"
+    r"Q3DModel|Q2DModel|CircuitDesign|IcepakModel)'[\s\S]{0,600}?Name='([^']+)'"
+)
+_DESIGN_EDITOR_RE = re.compile(r"DesignEditor='([^']+)'")
+_BLOCK_TO_RUNTIME = {
+    "HFSSModel": "ansys.pyaedt.hfss",
+    "PlanarEMCircuit": "ansys.pyaedt.hfss3dlayout",
+    "HFSS3DLayout": "ansys.pyaedt.hfss3dlayout",
+    "Maxwell3DModel": "ansys.pyaedt.desktop",
+    "Maxwell2DModel": "ansys.pyaedt.desktop",
+    "Q3DModel": "ansys.pyaedt.desktop",
+    "Q2DModel": "ansys.pyaedt.desktop",
+    "CircuitDesign": "ansys.pyaedt.desktop",
+    "IcepakModel": "ansys.pyaedt.desktop",
+}
 
 
-def _runtime_imports():
-    try:
-        from eda_bridge_runtime import (
-            Adapter,
-            AdapterResult,
-            ExecutionLedger,
-            JobStore,
-            ResponseEnvelope,
-            Runtime,
-            run_job_worker,
-            spawn_detached_worker,
-        )
-        from eda_bridge_runtime.transport import serve_json_lines
-    except ImportError as exc:
-        raise RuntimeError(
-            "EDA Runtime support is not installed. Install ansysem-agent-bridge[runtime]."
-        ) from exc
-    return {
-        "Adapter": Adapter,
-        "AdapterResult": AdapterResult,
-        "ExecutionLedger": ExecutionLedger,
-        "JobStore": JobStore,
-        "ResponseEnvelope": ResponseEnvelope,
-        "Runtime": Runtime,
-        "run_job_worker": run_job_worker,
-        "serve_json_lines": serve_json_lines,
-        "spawn_detached_worker": spawn_detached_worker,
-    }
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def runtime_state_dir() -> Path:
-    path = agent_home() / "runtime"
+    path = agent_home(ensure=True) / "runtime"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -98,1033 +100,654 @@ def default_ledger_path() -> Path:
     return runtime_state_dir() / "execution-ledger.sqlite3"
 
 
-_OPERATIONS = {
-    "capabilities": {"handler": "_execute_capabilities", "mutates": False},
-    "design.live_finalize": {"handler": "_execute_design_live_finalize", "mutates": True},
-    "design.live_patch": {"handler": "_execute_design_live_patch", "mutates": True},
-    "docs.get": {"handler": "_execute_docs_get", "mutates": False},
-    "docs.symbol": {"handler": "_execute_docs_get", "mutates": False},
-    "docs.query": {"handler": "_execute_docs_get", "mutates": False},
-    "docs.status": {"handler": "_execute_docs_get", "mutates": False},
-    "experience.get": {"handler": "_execute_experience_get", "mutates": False},
-    "experience.list": {"handler": "_execute_experience_list", "mutates": False},
-    "layout.build": {"handler": "_execute_layout_build", "mutates": True},
-    "layout.export_image": {"handler": "_execute_layout_export_image", "mutates": False},
-    "layout.solve": {"handler": "_execute_layout_solve", "mutates": True},
-    "model.apply": {"handler": "_execute_model_apply", "mutates": True},
-    "native.execute": {"handler": "_execute_native_execute", "mutates": True},
-    "project.create": {"handler": "_execute_project_create", "mutates": True},
-    "project.inspect": {"handler": "_execute_project_inspect", "mutates": False},
-    "runtime.snapshot": {"handler": "_execute_runtime_snapshot", "mutates": False},
-    "session.launch": {"handler": "_execute_session_launch", "mutates": True},
-    "session.release": {"handler": "_execute_session_release", "mutates": True},
-    "workspace.abort": {"handler": "_execute_workspace_abort", "mutates": True},
-    "workspace.begin": {"handler": "_execute_workspace_begin", "mutates": True},
-    "workspace.promote": {"handler": "_execute_workspace_promote", "mutates": True},
-    "workspace.reconcile": {"handler": "_execute_workspace_reconcile", "mutates": True},
-    "workspace.rollback": {"handler": "_execute_workspace_rollback", "mutates": True},
-    "workspace.status": {"handler": "_execute_workspace_status", "mutates": False},
-    "vnext.context": {"handler": "_execute_vnext_context", "mutates": False},
-    "vnext.inspect": {"handler": "_execute_vnext_run", "mutates": False},
-    "vnext.run": {"handler": "_execute_vnext_run", "mutates": True},
-    "vnext.rollback": {"handler": "_execute_vnext_rollback", "mutates": True},
-    "vnext.job_status": {"handler": "_execute_vnext_job_status", "mutates": False},
-}
-
-_CERTIFIED_WORKFLOWS = {"layout.build", "layout.solve", "model.apply"}
-_NATIVE_RUNTIME = "ansys.pyaedt.hfss3dlayout"
-_CONTEXT_IDENTITY_FIELDS = (
-    "project",
-    "project_name",
-    "design",
-    "version",
-    "profile",
-    "display",
-    "target_kind",
-    "selection",
-)
+def _manifest_cache_path() -> Path:
+    return agent_home(ensure=True) / "runtime" / "manifest-cache.json"
 
 
-def _operation_class(operation: str) -> str:
-    if operation == "native.execute":
-        return "generic-native-execution"
-    if operation in _CERTIFIED_WORKFLOWS:
-        return "certified-workflow"
-    return "bridge-infrastructure"
+def _patch_store_path() -> Path:
+    return agent_home(ensure=True) / "runtime" / "patches.json"
 
 
-def _native_program_available() -> bool:
-    return True
+def _leases_db_path() -> Path:
+    return agent_home(ensure=True) / "runtime" / "resources.sqlite3"
 
 
-def _verified_content_binding(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    target = record.get("target")
-    binding = record.get("binding")
-    if not isinstance(target, dict) or not isinstance(binding, dict):
-        raise ValueError(
-            "AnsysEM context has no content-state binding; save the complete bundle and recapture"
-        )
-    if binding.get("schema_version") != 1 or binding.get("resource_kind") != "aedt-project":
-        raise ValueError("AnsysEM context content-state binding is unsupported")
-    project = Path(str(target.get("project") or "")).expanduser().resolve()
-    expected_identity = {
-        "project_name": target.get("project_name"),
-        "design": target.get("design"),
-        "version": target.get("version"),
-        "profile": target.get("profile"),
-        "display": target.get("display"),
+def _error_object(exc: Exception, *, recoverable: bool = False) -> dict[str, Any]:
+    if isinstance(exc, ExecutionError):
+        facts = exc.to_dict()
+        return {
+            "code": str(facts.get("code") or "execution_failed"),
+            "message": str(facts.get("message") or str(exc))[:1000],
+            "recoverable": recoverable,
+            "details": {
+                k: v for k, v in facts.items() if k not in {"code", "message"} and v is not None
+            },
+        }
+    return {
+        "code": type(exc).__name__,
+        "message": str(exc)[:1000],
+        "recoverable": recoverable,
+        "details": {},
     }
-    for field, expected in expected_identity.items():
-        if binding.get(field) != expected:
-            raise ValueError(f"AnsysEM context {field} binding is inconsistent")
-    try:
-        actual_revision = bundle_state_revision(project)
-    except (OSError, ValueError) as exc:
-        raise ValueError(
-            "AnsysEM context content state is unavailable; capture a fresh continuation"
-        ) from exc
-    if actual_revision != binding.get("state_revision"):
-        raise ValueError("AnsysEM context content state changed; capture a fresh continuation")
-    digest = binding.get("bundle_sha256")
-    if (
-        not isinstance(digest, str)
-        or len(digest) != 64
-        or any(char not in "0123456789abcdef" for char in digest)
-    ):
-        raise ValueError("AnsysEM context bundle fingerprint is invalid")
-    return target, binding
 
 
-def _materialize_context_native_plan(
-    value: Any, *, target: dict[str, Any], binding: dict[str, Any]
-) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise ValueError("native.execute requires a governed native program plan")
-    plan = deepcopy(value)
-    runtime = plan.get("runtime")
-    if runtime is not None and runtime != "" and runtime != _NATIVE_RUNTIME:
-        raise ValueError("native.execute runtime conflicts with the continuation context")
-    plan["runtime"] = _NATIVE_RUNTIME
+@dataclass(frozen=True)
+class RequestV2:
+    operation: str
+    target: dict[str, Any] = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
+    request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:12]}")
+    timeout_seconds: int | float = 30
+    idempotency_key: str | None = None
+    created_at: str = field(default_factory=_utc_now)
+    protocol: str = REQUEST_PROTOCOL
 
-    scope = plan.get("scope")
-    if not isinstance(scope, dict):
-        raise ValueError("context-driven native.execute still requires an explicit scope object")
-    resource_kind = scope.get("resource_kind")
-    if resource_kind is not None and resource_kind != "" and resource_kind != "aedt-project":
-        raise ValueError("native.execute resource kind conflicts with the continuation context")
-    scope["resource_kind"] = "aedt-project"
-    selectors = scope.get("selectors")
-    if not isinstance(selectors, dict):
-        raise ValueError("context-driven native.execute still requires scope.selectors")
-    for field in ("version", "design"):
-        expected = target.get(field)
-        supplied = selectors.get(field)
-        if supplied is not None and supplied != "" and supplied != expected:
-            raise ValueError(
-                f"native.execute selector {field} conflicts with the continuation context"
+    def __post_init__(self) -> None:
+        if self.protocol != REQUEST_PROTOCOL:
+            raise ValueError(f"Unsupported request protocol: {self.protocol!r}")
+        if not isinstance(self.operation, str) or not self.operation.strip():
+            raise ValueError("operation is required")
+        if not isinstance(self.target, dict):
+            raise ValueError("target must be a JSON object")
+        if not isinstance(self.payload, dict):
+            raise ValueError("payload must be a JSON object")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RequestV2:
+        raw = dict(data)
+        return cls(
+            protocol=str(raw.get("protocol") or REQUEST_PROTOCOL),
+            request_id=str(raw.get("request_id") or f"req_{uuid.uuid4().hex[:12]}"),
+            operation=str(raw.get("operation") or ""),
+            target=dict(raw.get("target") or {}),
+            payload=dict(raw.get("payload") or {}),
+            timeout_seconds=raw.get("timeout_seconds", 30),
+            idempotency_key=(
+                str(raw["idempotency_key"]) if raw.get("idempotency_key") is not None else None
+            ),
+            created_at=str(raw.get("created_at") or _utc_now()),
+        )
+
+
+@dataclass(frozen=True)
+class ResponseV2:
+    request_id: str
+    ok: bool
+    status: str
+    job_id: str | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+    error: dict[str, Any] | None = None
+    duration_ms: int = 0
+    protocol: str = RESPONSE_PROTOCOL
+
+    def __post_init__(self) -> None:
+        if self.status not in {"completed", "accepted", "failed", "cancelled"}:
+            raise ValueError(f"Invalid response status: {self.status!r}")
+        if self.status == "failed" and not self.error:
+            raise ValueError("Failed response requires error")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def handshake_response() -> dict[str, Any]:
+    return {
+        "protocol": HANDSHAKE_PROTOCOL,
+        "version": PROTOCOL_VERSION,
+        "bridge": BRIDGE_NAME,
+        "bridge_version": __version__,
+        "fast_ops": list(FAST_OPS),
+    }
+
+
+def _request_fingerprint(request: RequestV2) -> str:
+    body = {
+        "operation": request.operation,
+        "target": request.target,
+        "payload": {k: v for k, v in request.payload.items() if k not in {"patch_id", "stage_dir"}},
+    }
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class V2JobStore:
+    """Durable SQLite job store for detached copy_solve operations."""
+
+    _TRANSITIONS = {
+        "queued": {"running", "cancelled", "failed"},
+        "running": {"completed", "failed", "cancelled"},
+        "completed": set(),
+        "failed": set(),
+        "cancelled": set(),
+    }
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(self.path, timeout=30)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA journal_mode=WAL")
+        self.connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS v2_jobs (
+                job_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                idempotency_key TEXT UNIQUE,
+                fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL,
+                patch_id TEXT NOT NULL,
+                stage_dir TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                result_json TEXT,
+                error_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS v2_job_events (
+                cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS v2_job_cancellations (
+                job_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                requested_at TEXT NOT NULL
+            );
+            """
+        )
+        self.connection.commit()
+
+    def submit(
+        self,
+        request: RequestV2,
+        *,
+        patch_id: str,
+        stage_dir: str,
+    ) -> dict[str, Any]:
+        fingerprint = _request_fingerprint(request)
+        now = _utc_now()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if request.idempotency_key:
+                existing = self.connection.execute(
+                    "SELECT * FROM v2_jobs WHERE idempotency_key = ?",
+                    (request.idempotency_key,),
+                ).fetchone()
+                if existing:
+                    if str(existing["fingerprint"]) != fingerprint:
+                        raise ExecutionError(
+                            "idempotency_conflict",
+                            "Idempotency key belongs to a different request",
+                            phase="admission",
+                        )
+                    self.connection.commit()
+                    return self._job(existing)
+            job_id = f"job_{uuid.uuid4().hex[:12]}"
+            stored_req = RequestV2(
+                operation=request.operation,
+                target=request.target,
+                payload={**request.payload, "patch_id": patch_id, "stage_dir": stage_dir},
+                request_id=request.request_id,
+                timeout_seconds=request.timeout_seconds,
+                idempotency_key=request.idempotency_key,
+                created_at=request.created_at,
             )
-        if not expected:
-            raise ValueError(f"AnsysEM continuation context has no bound {field}")
-        selectors[field] = expected
+            self.connection.execute(
+                """
+                INSERT INTO v2_jobs (
+                    job_id, request_id, idempotency_key, fingerprint, status,
+                    patch_id, stage_dir, request_json, result_json, error_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, NULL, NULL, ?, ?)
+                """,
+                (
+                    job_id,
+                    request.request_id,
+                    request.idempotency_key,
+                    fingerprint,
+                    patch_id,
+                    stage_dir,
+                    json.dumps(stored_req.to_dict(), sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            self._event(job_id, "queued", {"event": "job.queued", "request_id": request.request_id})
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+        return self.get(job_id)
 
-    project = Path(str(target["project"])).expanduser().resolve()
-    read_paths = scope.get("read_paths")
-    if read_paths is not None and read_paths != []:
-        if not isinstance(read_paths, list) or len(read_paths) != 1:
-            raise ValueError("native.execute read scope conflicts with the continuation context")
-        if Path(str(read_paths[0])).expanduser().resolve() != project:
-            raise ValueError("native.execute read path conflicts with the continuation context")
-    scope["read_paths"] = [str(project)]
+    def transition(
+        self,
+        job_id: str,
+        status: str,
+        *,
+        detail: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.connection.execute("BEGIN IMMEDIATE")
+        with self.connection:
+            row = self.connection.execute(
+                "SELECT * FROM v2_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown job: {job_id}")
+            current = str(row["status"])
+            if status not in self._TRANSITIONS[current]:
+                raise ValueError(f"Invalid job transition: {current} -> {status}")
+            now = _utc_now()
+            result_json = (
+                json.dumps(result, ensure_ascii=False, sort_keys=True)
+                if result is not None
+                else None
+            )
+            error_json = (
+                json.dumps(error, ensure_ascii=False, sort_keys=True) if error is not None else None
+            )
+            self.connection.execute(
+                """
+                UPDATE v2_jobs
+                SET status = ?,
+                    result_json = COALESCE(?, result_json),
+                    error_json = COALESCE(?, error_json),
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (status, result_json, error_json, now, job_id),
+            )
+            self._event(job_id, status, detail or {"event": f"job.{status}"})
+        return self.get(job_id)
 
-    if plan.get("effect") == "mutate":
-        transaction = plan.get("transaction")
-        if not isinstance(transaction, dict):
-            raise ValueError("context-driven mutation still requires an explicit transaction")
-        expected_fingerprints = {str(project): binding["bundle_sha256"]}
-        supplied_fingerprints = transaction.get("source_fingerprints")
-        if supplied_fingerprints is not None and supplied_fingerprints != {}:
-            if not isinstance(supplied_fingerprints, dict) or len(supplied_fingerprints) != 1:
-                raise ValueError(
-                    "native.execute source fingerprint conflicts with the continuation context"
+    def _event(self, job_id: str, status: str, detail: dict[str, Any]) -> None:
+        self.connection.execute(
+            "INSERT INTO v2_job_events (job_id, timestamp, status, detail_json) "
+            "VALUES (?, ?, ?, ?)",
+            (job_id, _utc_now(), status, json.dumps(redact(detail), sort_keys=True)),
+        )
+
+    def get(self, job_id: str) -> dict[str, Any]:
+        row = self.connection.execute(
+            "SELECT * FROM v2_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown job: {job_id}")
+        return self._job(row)
+
+    def request(self, job_id: str) -> RequestV2:
+        row = self.connection.execute(
+            "SELECT request_json FROM v2_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown job: {job_id}")
+        return RequestV2.from_dict(json.loads(row["request_json"]))
+
+    def events(self, job_id: str, after_cursor: int = 0) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT * FROM v2_job_events WHERE job_id = ? AND cursor > ? ORDER BY cursor",
+            (job_id, after_cursor),
+        ).fetchall()
+        return [
+            {
+                "cursor": row["cursor"],
+                "timestamp": row["timestamp"],
+                "status": row["status"],
+                "detail": json.loads(row["detail_json"]),
+            }
+            for row in rows
+        ]
+
+    def record_event(self, job_id: str, detail: dict[str, Any]) -> dict[str, Any]:
+        row = self.connection.execute(
+            "SELECT status FROM v2_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown job: {job_id}")
+        with self.connection:
+            self._event(job_id, str(row["status"]), detail)
+        return self.events(job_id)[-1]
+
+    def cancel(self, job_id: str, reason: str = "Cancelled by user") -> dict[str, Any]:
+        clean_reason = reason.strip() or "Cancelled by user"
+        self.connection.execute("BEGIN IMMEDIATE")
+        with self.connection:
+            job = self.get(job_id)
+            if job["status"] not in {"queued", "running"}:
+                return job
+            self.connection.execute(
+                "INSERT OR IGNORE INTO v2_job_cancellations VALUES (?, ?, ?)",
+                (job_id, clean_reason, _utc_now()),
+            )
+            if job["status"] == "queued":
+                self.connection.execute(
+                    "UPDATE v2_jobs SET status = 'cancelled', updated_at = ? WHERE job_id = ?",
+                    (_utc_now(), job_id),
                 )
-            supplied_path, supplied_digest = next(iter(supplied_fingerprints.items()))
-            if (
-                Path(str(supplied_path)).expanduser().resolve() != project
-                or str(supplied_digest).casefold() != binding["bundle_sha256"]
-            ):
-                raise ValueError(
-                    "native.execute source fingerprint conflicts with the continuation context"
+            self._event(
+                job_id,
+                "cancelled" if job["status"] == "queued" else "running",
+                {"event": "cancellation.requested", "reason": clean_reason},
+            )
+        return self.get(job_id)
+
+    def cancellation_requested(self, job_id: str) -> bool:
+        return (
+            self.connection.execute(
+                "SELECT 1 FROM v2_job_cancellations WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            is not None
+        )
+
+    def recover_orphans(self) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT job_id, status FROM v2_jobs WHERE status IN ('queued', 'running')"
+        ).fetchall()
+        recovered: list[dict[str, Any]] = []
+        for row in rows:
+            job_id = str(row["job_id"])
+            self.connection.execute("BEGIN IMMEDIATE")
+            with self.connection:
+                current = self.get(job_id)
+                if current["status"] not in {"queued", "running"}:
+                    continue
+                evts = self.events(job_id)
+                owners = [
+                    ev["detail"]["pid"]
+                    for ev in evts
+                    if ev["detail"].get("event") == "worker.started"
+                ]
+                pids = (
+                    owners[-1:]
+                    if current["status"] == "running"
+                    else [
+                        ev["detail"]["pid"]
+                        for ev in evts
+                        if ev["detail"].get("event") == "worker.spawned"
+                    ]
                 )
-        transaction["source_fingerprints"] = expected_fingerprints
-    return plan
+                if not pids or any(_pid_is_alive(int(pid)) for pid in pids):
+                    continue
+                err = {
+                    "code": "worker_orphaned",
+                    "message": "Detached solver worker exited without writing a terminal result",
+                    "recoverable": False,
+                    "details": {"last_pid": int(pids[-1])},
+                }
+                self.connection.execute(
+                    "UPDATE v2_jobs SET status = 'failed', error_json = ?, updated_at = ? "
+                    "WHERE job_id = ?",
+                    (json.dumps(err, sort_keys=True), _utc_now(), job_id),
+                )
+                self._event(
+                    job_id, "failed", {"event": "worker.orphaned", "last_pid": int(pids[-1])}
+                )
+            recovered.append(self.get(job_id))
+        return recovered
+
+    def close(self) -> None:
+        with suppress(Exception):
+            self.connection.close()
+
+    @staticmethod
+    def _job(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "job_id": row["job_id"],
+            "request_id": row["request_id"],
+            "idempotency_key": row["idempotency_key"],
+            "status": row["status"],
+            "patch_id": row["patch_id"],
+            "stage_dir": row["stage_dir"],
+            "request": redact(json.loads(row["request_json"])),
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            "error": json.loads(row["error_json"]) if row["error_json"] else None,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
 
 
-_DESIGN_BLOCK_RE = re.compile(
-    r"\$begin\s+'(?:PlanarEMCircuit|HFSSModel|HFSS3DLayout|Maxwell3DModel|Q3DModel|CircuitDesign)'"
-    r"[\s\S]{0,400}?Name='([^']+)'"
-)
-_DESIGN_EDITOR_RE = re.compile(r"DesignEditor='([^']+)'")
+def _spawn_detached_worker(
+    command: list[str],
+    *,
+    job_id: str,
+    log_path: Path,
+    store: V2JobStore,
+) -> int:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    stream = log_path.open("ab", buffering=0)
+    options: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": stream,
+        "stderr": subprocess.STDOUT,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    else:
+        options["start_new_session"] = True
+    try:
+        process = subprocess.Popen(command, **options)  # noqa: S603
+    except Exception:
+        stream.close()
+        raise
+    stream.close()
+    store.record_event(
+        job_id,
+        {"event": "worker.spawned", "pid": process.pid, "log_path": str(log_path)},
+    )
+    return process.pid
 
 
-def _infer_aedt_design_name(project_path: Path) -> str | None:
-    """Return the first real design name declared inside an .aedt ASCII project file."""
+def _infer_aedt_design_info(
+    project_path: Path, requested_design: str | None = None
+) -> tuple[str | None, str | None]:
+    """Return (design_name, block_type) declared inside an .aedt ASCII project file."""
     try:
         with project_path.open("r", encoding="utf-8", errors="ignore") as stream:
             head = stream.read(4 * 1024 * 1024)
     except OSError:
-        return None
-    match = _DESIGN_BLOCK_RE.search(head) or _DESIGN_EDITOR_RE.search(head)
-    if match:
-        name = match.group(1).strip()
-        if name:
-            return name
-    return None
+        return (requested_design, None)
+    matches = [(m.group(2).strip(), m.group(1).strip()) for m in _DESIGN_BLOCK_RE.finditer(head)]
+    if requested_design:
+        for name, block in matches:
+            if name == requested_design:
+                return (name, block)
+        for name, block in matches:
+            if name.casefold() == requested_design.casefold():
+                return (name, block)
+    if matches:
+        return matches[0]
+    editor_match = _DESIGN_EDITOR_RE.search(head)
+    if editor_match and editor_match.group(1).strip():
+        return (requested_design or editor_match.group(1).strip(), None)
+    return (requested_design, None)
 
 
-class _AnsysAdapterBase:
-    @staticmethod
-    def resource_keys(request):
-        from eda_bridge_runtime import RequestEnvelope
-        from eda_bridge_runtime.resources import resource_keys
+def _infer_aedt_design_name(project_path: Path) -> str | None:
+    name, _ = _infer_aedt_design_info(project_path)
+    return name
 
-        resolved = DurableAnsysService._resolve_context(request)
-        target = dict(resolved.target)
-        if (
-            resolved.operation == "vnext.run"
-            and str((resolved.payload or {}).get("mode") or "") == "copy_solve"
-        ):
-            source = (
-                resolved.payload.get("workspace")
-                or target.get("workspace")
-                or target.get("project")
-                or "unresolved"
-            )
-            canonical = (
-                os.path.normcase(str(Path(str(source)).expanduser().resolve()))
-                if source != "unresolved"
-                else "unresolved"
-            )
-            patch_id = str(resolved.payload.get("patch_id") or resolved.request_id)
-            return (f"ansys-electronics-desktop:copy_solve:{canonical}:{patch_id}",)
-        resource = resolved.payload.get("resource_id") or target.get("resource_id")
-        handle = resolved.payload.get("release_handle") or target.get("release_handle")
-        if resource and handle:
-            from .session_lifecycle import OwnedSessionStore
 
-            target["project"] = OwnedSessionStore().authorize(str(resource), str(handle))["project"]
-        workspace = resolved.payload.get("workspace") or target.get("workspace")
-        if workspace and (Path(str(workspace)) / "workspace.json").is_file():
-            from .workspace import load_workspace
+def detect_copy_solve_runtime(
+    source: Path,
+    *,
+    requested_design: str | None = None,
+    target: Mapping[str, Any] | None = None,
+    explicit_runtime: str | None = None,
+) -> tuple[str, str, str, str | None]:
+    """Select (runtime, mode, resource_kind, design_name) for .aedb, 3D HFSS, 3D Layout, or AEDT."""
+    target = target or {}
+    if explicit_runtime:
+        if explicit_runtime not in BACKENDS:
+            raise ValueError(f"Unsupported Ansys runtime: {explicit_runtime!r}")
+        backend = BACKENDS[explicit_runtime]
+        mode = "offline" if explicit_runtime == "ansys.pyedb" else "background"
+        inferred_name, _ = (
+            (None, None)
+            if explicit_runtime == "ansys.pyedb"
+            else _infer_aedt_design_info(source, requested_design)
+        )
+        return (explicit_runtime, mode, backend.resource_kind, requested_design or inferred_name)
 
-            _, manifest = load_workspace(workspace)
-            target["source_project"] = manifest["source_project"]
-            target["project"] = str(Path(str(workspace)) / manifest["current_project"])
-        data = resolved.to_dict()
-        data["target"] = target
-        return resource_keys(RequestEnvelope.from_dict(data))
+    if source.suffix.casefold() == ".aedb":
+        return ("ansys.pyedb", "offline", "edb-database", None)
+
+    inferred_name, block_type = _infer_aedt_design_info(source, requested_design)
+    design_name = requested_design or inferred_name
+    if block_type and block_type in _BLOCK_TO_RUNTIME:
+        runtime_name = _BLOCK_TO_RUNTIME[block_type]
+        return (runtime_name, "background", "aedt-project", design_name or "Design1")
+
+    eda_hint = str(target.get("eda") or "").casefold()
+    editor_hint = str(target.get("editor") or "").casefold()
+    if eda_hint == "hfss3dlayout" or editor_hint == "layout":
+        return (
+            "ansys.pyaedt.hfss3dlayout",
+            "background",
+            "aedt-project",
+            design_name or "HFSS3DLayout1",
+        )
+    if eda_hint == "hfss" or editor_hint == "3d modeler":
+        return ("ansys.pyaedt.hfss", "background", "aedt-project", design_name or "HFSSDesign1")
+    if source.with_suffix(".aedb").is_dir():
+        return (
+            "ansys.pyaedt.hfss3dlayout",
+            "background",
+            "aedt-project",
+            design_name or "HFSS3DLayout1",
+        )
+    return ("ansys.pyaedt.hfss", "background", "aedt-project", design_name or "HFSSDesign1")
+
+
+def authorize_captured_aedt_session(
+    context_id: str,
+    *,
+    project: str | Path | None = None,
+    version: str | None = None,
+    design: str | None = None,
+) -> dict[str, Any]:
+    """Validate and return live session coordinates from a host-local eda.context-ref/v1 record."""
+    record = load_context_ref(context_id)
+    if record is None:
+        raise ValueError(f"AnsysEM context reference not found on this host: {context_id!r}")
+    session = record.get("session") if isinstance(record.get("session"), dict) else {}
+    pid = int(session.get("pid") or 0)
+    port = int(session.get("port") or 0)
+    if pid <= 0 or port <= 0 or not _pid_is_alive(pid):
+        raise RuntimeError("AnsysEM context session is no longer live")
+    recorded_project = str(record.get("workspace_or_project") or "")
+    if (
+        project
+        and recorded_project
+        and Path(recorded_project).expanduser().resolve() != Path(project).expanduser().resolve()
+    ):
+        raise PermissionError("AnsysEM context project identity does not match")
+    recorded_version = str(record.get("eda_version") or "")
+    if version and recorded_version and recorded_version != str(version):
+        raise PermissionError("AnsysEM context version identity does not match")
+    recorded_design = str(record.get("design_or_cellview") or "")
+    if (
+        design
+        and recorded_design
+        and record.get("scope") != "project"
+        and recorded_design != str(design)
+    ):
+        raise PermissionError("AnsysEM context design identity does not match")
+    return {
+        "pid": pid,
+        "port": port,
+        "display": session.get("display"),
+        "session_id": session.get("session_id"),
+        "version": recorded_version or (str(version) if version else None),
+        "project": recorded_project or (str(project) if project else None),
+        "design": recorded_design or (str(design) if design else None),
+        "ownership": "user-owned-context",
+    }
+
+
+class AnsysBridgeAdapter:
+    """Implements all 13 canonical Protocol v2 bridge operations with flat data responses."""
 
     name = "ansysem-agent-bridge"
     version = __version__
 
-    def capabilities(self, target: dict[str, Any] | None = None) -> dict[str, Any]:
-        target = target or {}
-        descriptors = [
-            {
-                "id": operation,
-                "operation_class": _operation_class(operation),
-                "mutates": _OPERATIONS[operation]["mutates"],
-                "requires_context": False,
-            }
-            for operation in sorted(_OPERATIONS)
-            if operation != "capabilities"
-        ]
-        for descriptor in descriptors:
-            if descriptor["id"] in _CERTIFIED_WORKFLOWS:
-                descriptor["compiled_shortcut"] = compiled_shortcut_binding(descriptor["id"])
-                descriptor["state"] = shortcut_state(
-                    descriptor["id"], version=str(target.get("version") or "2026.1")
-                )
-            if descriptor["id"] == "project.create":
-                descriptor.update(
-                    {
-                        "target_kind": "hfss-3d-layout-project",
-                        "returns_context": True,
-                        "input_schema": {
-                            "required": ["project", "design", "version"],
-                            "optional": ["profile", "display", "redact_paths"],
-                        },
-                    }
-                )
-            if descriptor["id"] == "session.launch":
-                descriptor["resource_lifecycle"] = {
-                    "creates_when": "a new interactive AEDT desktop is launched",
-                    "kind": "aedt-desktop",
-                    "release_operation": "session.release",
-                }
-                descriptor["input_schema"] = {
-                    "required": ["project", "version"],
-                    "optional": ["design", "port", "validate", "redact_paths"],
-                }
-            if descriptor["id"] == "session.release":
-                descriptor["input_schema"] = {
-                    "required": ["resource_id", "release_handle"],
-                    "optional": ["timeout_seconds"],
-                }
-            if descriptor["id"] == "runtime.snapshot":
-                descriptor["input_schema"] = {
-                    "required": [],
-                    "optional": [
-                        "project",
-                        "version",
-                        "design",
-                        "live",
-                        "validate",
-                        "redact_paths",
-                        "reuse_existing",
-                        "resource_id",
-                        "release_handle",
-                    ],
-                    "owned_session_reuse": {
-                        "requires_together": ["resource_id", "release_handle"],
-                        "identity_bound": ["project", "version", "design"],
-                    },
-                }
-            if descriptor["id"] == "project.inspect":
-                descriptor["input_schema"] = {
-                    "required": ["project"],
-                    "optional": ["redact_paths"],
-                }
-            if descriptor["id"] == "layout.export_image":
-                descriptor["input_schema"] = {
-                    "required": ["project", "version", "output"],
-                    "optional": ["design", "port", "width", "height", "redact_paths"],
-                }
-            if descriptor["id"] == "design.live_patch":
-                descriptor.update(
-                    {
-                        "operation_class": "typed-live-edit",
-                        "run_model": "synchronous",
-                        "input_schema": {
-                            "required": [
-                                "project",
-                                "version",
-                                "design",
-                            ],
-                            "optional": [
-                                "operation",
-                                "operations",
-                                "resource_id",
-                                "release_handle",
-                                "schema_version",
-                                "patch_id",
-                                "expected_revision",
-                                "conflict_policy",
-                                "validation",
-                            ],
-                            "authorization": {
-                                "requires_one_of": [
-                                    ["resource_id", "release_handle"],
-                                    ["EDA_CONTEXT:live-session"],
-                                ]
-                            },
-                            "requires_one_of": ["operation", "operations"],
-                            "operation_schema": (
-                                "eda.live-edit/v1 + ansysem.live-design-operation/v2"
-                            ),
-                        },
-                    }
-                )
-            if descriptor["id"] == "design.live_finalize":
-                descriptor.update(
-                    {
-                        "operation_class": "typed-live-edit",
-                        "run_model": "synchronous",
-                        "input_schema": {
-                            "required": ["project", "version", "design", "action"],
-                            "optional": ["resource_id", "release_handle", "decision"],
-                            "action_enum": [
-                                "keep_unsaved",
-                                "save",
-                                "discard_unsaved",
-                                "rollback_patch",
-                            ],
-                            "authorization": {
-                                "requires_one_of": [
-                                    ["resource_id", "release_handle"],
-                                    ["EDA_CONTEXT:live-session"],
-                                ]
-                            },
-                        },
-                    }
-                )
-            if descriptor["id"] == "layout.build":
-                descriptor["input_schema"] = {
-                    "required": ["plan"],
-                    "plan_schema": "ansysem.hfss3dlayout-build/v1",
-                }
-            if descriptor["id"] == "layout.solve":
-                descriptor["input_schema"] = {
-                    "required": ["plan"],
-                    "plan_schema": "ansysem.hfss3dlayout-solve/v1",
-                }
-            if descriptor["id"] == "model.apply":
-                descriptor["input_schema"] = {
-                    "required": ["plan"],
-                    "plan_schema": "ansysem.operation-plan/v1",
-                }
-            if descriptor["id"] == "native.execute":
-                from .native_backends import BACKENDS
-
-                native_available = _native_program_available()
-                descriptor.update(
-                    {
-                        "accepts_context": True,
-                        "returns_context": True,
-                        "backends": [
-                            {
-                                "runtime": item.runtime,
-                                "modes": list(item.modes),
-                                "resource_kind": item.resource_kind,
-                                "sdk_module": item.sdk_module,
-                            }
-                            for item in BACKENDS.values()
-                        ],
-                        "python_environment": "normal Python with installed SDK dependencies",
-                        "authorization": "checked against the selected target at execution",
-                        "state": {
-                            "available": native_available,
-                            "healthy": native_available,
-                        },
-                        "input_schema": {
-                            "required": ["plan"],
-                            "plan_schema": "eda.native-program/v1",
-                            "agent_required": [
-                                "purpose",
-                                "plan.effect",
-                                "plan.mode",
-                                "plan.program",
-                                "plan.scope.write_paths",
-                                "plan.scope.artifacts",
-                                "plan.transaction.strategy",
-                                "plan.transaction.fresh_reopen",
-                                "plan.transaction.promotion",
-                                "plan.validation",
-                                "plan.limits",
-                            ],
-                            "derived_fields": [
-                                "plan.program_id",
-                                "plan.program.sha256",
-                                "plan.validation.program.sha256",
-                                "plan.runtime",
-                                "plan.scope.resource_kind",
-                                "plan.scope.selectors.version",
-                                "plan.scope.selectors.design",
-                                "plan.scope.read_paths",
-                                "plan.transaction.source_fingerprints",
-                            ],
-                        },
-                    }
-                )
-            if descriptor["id"] == "docs.status":
-                descriptor["input_schema"] = {
-                    "required": [],
-                    "optional": ["instance", "docs_root"],
-                }
-            if descriptor["id"] == "docs.symbol":
-                descriptor["input_schema"] = {
-                    "required": ["query"],
-                    "optional": ["sdk", "limit"],
-                    "sdk": ["pyaedt", "pyedb"],
-                }
-            if descriptor["id"] == "docs.query":
-                descriptor["input_schema"] = {
-                    "required": ["query"],
-                    "optional": ["instance", "docs_root", "module", "limit"],
-                }
-            if descriptor["id"] == "docs.get":
-                descriptor["input_schema"] = {
-                    "required": ["source_ref"],
-                    "optional": ["instance", "docs_root", "focus", "max_chars"],
-                }
-            if descriptor["id"] == "experience.list":
-                descriptor["input_schema"] = {
-                    "required": [],
-                    "optional": [
-                        "intents",
-                        "tags",
-                        "version",
-                        "profile",
-                        "capability",
-                    ],
-                    "filter_semantics": "exact metadata match",
-                }
-            if descriptor["id"] == "experience.get":
-                descriptor["input_schema"] = {
-                    "one_of": [
-                        {"required": ["asset_id"]},
-                        {"required": ["version", "profile", "capability"]},
-                    ],
-                    "optional": ["max_chars"],
-                    "normal_use": (
-                        "resolve and read one unique exact metadata match without "
-                        "listing the library first"
-                    ),
-                }
-            if descriptor["id"] == "workspace.begin":
-                descriptor["input_schema"] = {
-                    "required": ["source", "workspace", "adapter", "version", "design"],
-                    "optional": [
-                        "profile",
-                        "workspace_id",
-                        "source_fingerprint",
-                        "redact_paths",
-                    ],
-                }
-            if descriptor["id"] == "workspace.status":
-                descriptor["input_schema"] = {
-                    "required": ["workspace"],
-                    "optional": ["redact_paths"],
-                }
-            if descriptor["id"] == "workspace.reconcile":
-                descriptor["input_schema"] = {
-                    "required": ["workspace", "patch"],
-                    "patch_schema": "ansysem.workspace-patch/v1",
-                    "optional": ["redact_paths"],
-                }
-            if descriptor["id"] in {"workspace.rollback", "workspace.abort"}:
-                descriptor["input_schema"] = {
-                    "required": ["workspace", "expected_workspace_revision"],
-                    "optional": ["redact_paths"],
-                }
-            if descriptor["id"] == "workspace.promote":
-                descriptor["input_schema"] = {
-                    "required": ["workspace", "expected_workspace_revision", "output"],
-                    "optional": ["promotion_id", "retain_candidate", "redact_paths"],
-                }
-            schema = descriptor.get("input_schema")
-            if isinstance(schema, dict):
-                fields = set(schema.get("required") or []) | set(schema.get("optional") or [])
-                descriptions = dict(schema.get("field_descriptions") or {})
-                if "instance" in fields:
-                    descriptions["instance"] = (
-                        "Ansys Electronics Desktop installation selector "
-                        "(installation_id); never a project, design, editor, or model object"
-                    )
-                if "project" in fields:
-                    descriptions["project"] = "Exact .aedt project filesystem path"
-                if "design" in fields:
-                    descriptions["design"] = "Exact AEDT design name within the selected project"
-                if "workspace" in fields:
-                    descriptions["workspace"] = "Exact candidate-workspace directory path"
-                if descriptions:
-                    schema["field_descriptions"] = descriptions
-                    descriptor["input_schema"] = schema
-        from eda_bridge_runtime import stable_origin_id
-
-        return {
-            "eda": "ansys-electronics-desktop",
-            "origin_id": stable_origin_id("ansys-electronics-desktop"),
-            "execution_host_role": "eda-worker",
-            "run_model": "durable",
-            "session_model": "durable-job",
-            "operations": descriptors,
-            "execution_routes": ["native.execute", "compiled_workflow"],
-            "target": {key: target[key] for key in ("profile", "display") if key in target},
-        }
-
-    def execute(self, request, context):
-        AdapterResult = _runtime_imports()["AdapterResult"]
-        if request.operation not in _OPERATIONS:
-            raise ValueError(f"unsupported AnsysEM Runtime operation: {request.operation}")
-        started = time.monotonic()
-        context.emit(
-            "ansysem.operation.started",
-            {
-                "operation": request.operation,
-                "profile": request.target.get("profile"),
-                "display": os.environ.get("DISPLAY"),
-            },
-        )
-        result = self._dispatch(request, context)
-        elapsed_ms = round((time.monotonic() - started) * 1000, 3)
-        context.emit(
-            "ansysem.operation.completed",
-            {
-                "operation": request.operation,
-                "status": result.get("status"),
-                "adapter_total_ms": elapsed_ms,
-            },
-        )
-        status = (
-            "passed"
-            if request.operation.startswith("docs.")
-            or result.get("status") in {"ready", "passed", "preserved", "removed"}
-            else "failed"
-        )
-        return AdapterResult(
-            status=status,
-            result={"bridge": result, "timing": {"adapter_total_ms": elapsed_ms}},
-            error={
-                "code": "validation_failed",
-                "phase": "validation",
-                "message": str(result.get("error") or result.get("status")),
-                "evidence": result,
-            }
-            if status == "failed"
-            else None,
-        )
+    def _hydrate_target(self, target: Mapping[str, Any]) -> dict[str, Any]:
+        merged = dict(target)
+        raw_cid = merged.get("context_id") or merged.get("ref")
+        if isinstance(raw_cid, str) and normalize_context_id(raw_cid):
+            record = load_context_ref(raw_cid)
+            if isinstance(record, dict):
+                merged.setdefault("workspace_or_project", record.get("workspace_or_project"))
+                merged.setdefault("design_or_cellview", record.get("design_or_cellview"))
+                merged.setdefault("eda", record.get("eda"))
+                merged.setdefault("eda_version", record.get("eda_version"))
+                merged.setdefault("editor", record.get("editor"))
+                merged.setdefault("scope", record.get("scope"))
+                merged.setdefault("selection", record.get("selection"))
+                merged.setdefault("branch_items", record.get("branch_items"))
+                if not merged.get("session") and isinstance(record.get("session"), dict):
+                    merged["session"] = dict(record["session"])
+        return merged
 
     @staticmethod
-    def _value(request, name: str, *, required: bool = False, default: Any = None) -> Any:
-        value = request.payload.get(name, request.target.get(name, default))
-        if required and (value is None or value == ""):
-            raise ValueError(f"AnsysEM Runtime field is required: {name}")
-        return value
+    def _extract_workspace_and_cellview(
+        target: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> tuple[str | None, str]:
+        ws = (
+            payload.get("workspace_or_project")
+            or payload.get("workspace")
+            or payload.get("project")
+            or target.get("workspace_or_project")
+            or target.get("workspace")
+            or target.get("project")
+        )
+        cv = (
+            payload.get("design_or_cellview")
+            or payload.get("cellview")
+            or payload.get("design")
+            or target.get("design_or_cellview")
+            or target.get("cellview")
+            or target.get("design")
+            or ""
+        )
+        return (str(ws) if ws else None, str(cv).strip())
 
     @staticmethod
-    def requires_admission(request):
-        return _OPERATIONS.get(request.operation, {"mutates": True})["mutates"]
-
-    def _dispatch(self, request, context=None):
-        definition = _OPERATIONS.get(request.operation)
-        if definition is None:
-            raise ValueError(f"Unsupported operation: {request.operation}")
-        return getattr(self, definition["handler"])(request, context)
-
-    def _execute_capabilities(self, request, context=None):
+    def _extract_session_coords(
+        target: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        session = (
+            payload.get("session")
+            if isinstance(payload.get("session"), Mapping)
+            else target.get("session")
+            if isinstance(target.get("session"), Mapping)
+            else {}
+        )
+        pid = session.get("pid", target.get("pid", target.get("process_id")))
+        port = session.get("port", target.get("port"))
+        display = session.get("display", target.get("display"))
         return {
-            "status": "ready",
-            "capabilities": capability_map(
-                project=self._value(request, "project"),
-                docs_root=self._value(request, "docs_root"),
-                display=self._value(request, "display"),
-            ),
+            "pid": int(pid) if pid is not None else None,
+            "port": int(port) if port is not None else None,
+            "display": str(display) if display else None,
+            "session_id": session.get("session_id"),
         }
 
-    def _execute_docs_get(self, request, context=None):
-        operation = request.operation
-        if request.is_mutating:
-            raise ValueError("AnsysEM documentation operations require payload.mutating=false")
-        if operation == "docs.symbol":
-            from .sdk_docs import describe
-
-            return describe(
-                str(request.payload.get("query") or ""),
-                sdk=str(request.payload.get("sdk") or "all"),
-                limit=int(request.payload.get("limit", 6)),
-            )
-        explicit_root = self._value(request, "docs_root")
-        version = self._value(request, "version")
-        if explicit_root:
-            root = Path(str(explicit_root)).expanduser().resolve()
-        else:
-            configured = os.environ.get("ANSYSEM_DOC_ROOT")
-            if configured:
-                root = Path(configured).expanduser().resolve()
-            else:
-                installation = select_installation(self._value(request, "instance"))
-                version = version or installation.version
-                from .docs_ingest import discover_docs_root
-
-                discovered = installation.docs_root or discover_docs_root(installation.root)
-                if not discovered:
-                    return {"status": "source_missing", "results": [], "execution_available": True}
-                root = Path(discovered).expanduser().resolve()
-        if operation == "docs.status":
-            return {"status": "ready", "docs": docs_status(root)}
-        if operation == "docs.query":
-            return {
-                "status": "ready",
-                **query_docs(
-                    root,
-                    str(request.payload.get("query") or ""),
-                    module=request.payload.get("module"),
-                    limit=int(request.payload.get("limit", 6)),
-                    version=version,
-                ),
-            }
-        return {
-            "status": "ready",
-            **get_doc(
-                root,
-                str(request.payload.get("source_ref") or ""),
-                focus=request.payload.get("focus"),
-                max_chars=int(request.payload.get("max_chars", 4000)),
-                version=version,
-            ),
-        }
-
-    def _execute_experience_list(self, request, context=None):
-        return list_assets(
-            intents=list(request.payload.get("intents") or []),
-            tags=list(request.payload.get("tags") or []),
-            version=(str(request.payload["version"]) if request.payload.get("version") else None),
-            profile=(str(request.payload["profile"]) if request.payload.get("profile") else None),
-            capability=(
-                str(request.payload["capability"]) if request.payload.get("capability") else None
-            ),
-        )
-
-    def _execute_experience_get(self, request, context=None):
-        return get_asset(
-            (str(request.payload["asset_id"]) if request.payload.get("asset_id") else None),
-            version=(str(request.payload["version"]) if request.payload.get("version") else None),
-            profile=(str(request.payload["profile"]) if request.payload.get("profile") else None),
-            capability=(
-                str(request.payload["capability"]) if request.payload.get("capability") else None
-            ),
-            max_chars=int(request.payload.get("max_chars", 8000)),
-        )
-
-    def _execute_project_inspect(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        result = inspect_project_bundle(
-            self._value(request, "project", required=True), redact_paths=redact
-        )
-        return {"status": "ready" if result["bundle_complete"] else "blocked", "result": result}
-
-    def _execute_project_create(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        return create_hfss3dlayout_project(
-            project=self._value(request, "project", required=True),
-            design=str(self._value(request, "design", required=True)),
-            version=str(self._value(request, "version", required=True)),
-            connection_id=self._value(request, "connection_id"),
-            profile=self._value(request, "profile"),
-            expected_display=self._value(request, "display"),
-            redact_paths=redact,
-        )
-
-    def _execute_runtime_snapshot(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        if request.payload.get("leave_open"):
-            raise ValueError(
-                "runtime.snapshot cannot leave a new AEDT process open; use session.launch"
-            )
-        if request.payload.get("live"):
-            resource_id = self._value(request, "resource_id")
-            release_handle = self._value(request, "release_handle")
-            if bool(resource_id) != bool(release_handle):
-                raise ValueError(
-                    "runtime.snapshot owned-session reuse requires resource_id and release_handle"
-                )
-            owned = None
-            if resource_id:
-                owned = authorize_owned_aedt_session(
-                    resource_id=str(resource_id),
-                    release_handle=str(release_handle),
-                    project=self._value(request, "project", required=True),
-                    version=str(self._value(request, "version", required=True)),
-                    design=self._value(request, "design"),
-                )
-            return live_hfss3dlayout_probe(
-                project=self._value(request, "project", required=True),
-                version=self._value(request, "version", required=True),
-                design=self._value(request, "design"),
-                port=int(owned["port"] if owned else request.payload.get("port", 0)),
-                new_desktop=False if owned else not bool(request.payload.get("reuse_existing")),
-                close_desktop=False if owned else not bool(request.payload.get("leave_open")),
-                validate=bool(request.payload.get("validate")),
-                redact_paths=redact,
-                since_revision=request.payload.get("since_revision"),
-                expected_pid=int(owned["pid"]) if owned else None,
-            )
-        return runtime_snapshot(
-            installation_id=self._value(request, "instance"),
-            version=self._value(request, "version"),
-            project=self._value(request, "project"),
-            design=self._value(request, "design"),
-            editor=self._value(request, "editor"),
-            lane=str(request.payload.get("lane", "host")),
-            display=self._value(request, "display"),
-            docs_root=self._value(request, "docs_root"),
-            since_revision=request.payload.get("since_revision"),
-            redact_paths=redact,
-        )
-
-    def _execute_session_launch(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        result = live_hfss3dlayout_probe(
-            project=self._value(request, "project", required=True),
-            version=self._value(request, "version", required=True),
-            design=self._value(request, "design"),
-            port=int(request.payload.get("port", 0)),
-            new_desktop=True,
-            close_desktop=False,
-            validate=bool(request.payload.get("validate")),
-            redact_paths=redact,
-        )
-        resource = result.get("resource")
-        if result.get("status") not in {"ready", "passed"} and isinstance(resource, dict):
-            release_owned_aedt_session(
-                resource_id=str(resource.get("resource_id") or ""),
-                release_handle=str(resource.get("release_handle") or ""),
-            )
-        return result
-
-    def _execute_session_release(self, request, context=None):
-        return release_owned_aedt_session(
-            resource_id=str(self._value(request, "resource_id", required=True)),
-            release_handle=str(self._value(request, "release_handle", required=True)),
-            timeout_seconds=float(request.payload.get("timeout_seconds", 15.0)),
-        )
-
-    def _execute_design_live_patch(self, request, context=None):
-        import hashlib
-
-        from eda_bridge_runtime import LIVE_EDIT_SCHEMA, validate_live_edit
-
-        requested_operations = request.payload.get("operations")
-        legacy_operation = request.payload.get("operation")
-        if requested_operations is None and legacy_operation is not None:
-            requested_operations = [legacy_operation]
-        patch_id = str(request.payload.get("patch_id") or "")
-        if not patch_id:
-            material = str(
-                getattr(request, "idempotency_key", None)
-                or getattr(request, "request_id", "live-patch")
-            )
-            patch_id = "patch-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
-        common = validate_live_edit(
-            {
-                "schema_version": request.payload.get("schema_version") or LIVE_EDIT_SCHEMA,
-                "patch_id": patch_id,
-                "expected_revision": request.payload.get("expected_revision"),
-                "operations": requested_operations,
-                "conflict_policy": request.payload.get("conflict_policy") or "fail_on_change",
-                "validation": request.payload.get("validation") or "readback",
-            }
-        )
-        if common["expected_revision"] is not None:
-            raise ValueError(
-                "AnsysEM live edits currently require object preconditions, not a global revision"
-            )
-        return apply_live_patch(
-            resource_id=self._value(request, "resource_id"),
-            release_handle=self._value(request, "release_handle"),
-            context=request.target.get("_continuation_context"),
-            project=self._value(request, "project", required=True),
-            version=str(self._value(request, "version", required=True)),
-            design=str(self._value(request, "design", required=True)),
-            operations=common["operations"],
-            patch_id=common["patch_id"],
-        )
-
-    def _execute_design_live_finalize(self, request, context=None):
-        return finalize_live_design(
-            resource_id=self._value(request, "resource_id"),
-            release_handle=self._value(request, "release_handle"),
-            context=request.target.get("_continuation_context"),
-            project=self._value(request, "project", required=True),
-            version=str(self._value(request, "version", required=True)),
-            design=str(self._value(request, "design", required=True)),
-            action=str(self._value(request, "action", required=True)),
-            decision=request.payload.get("decision"),
-        )
-
-    def _execute_layout_export_image(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        return export_layout_image(
-            project=self._value(request, "project", required=True),
-            version=self._value(request, "version", required=True),
-            design=self._value(request, "design"),
-            port=int(request.payload.get("port", 0)),
-            output=request.payload["output"],
-            width=int(request.payload.get("width", 1600)),
-            height=int(request.payload.get("height", 1000)),
-            redact_paths=redact,
-        )
-
-    def _execute_layout_build(self, request, context=None):
-        operation = request.operation
-        redact = bool(request.payload.get("redact_paths", True))
-        plan = request.payload.get("plan")
-        if not isinstance(plan, dict):
-            raise ValueError("layout.build requires a structured plan object")
-        validate_shortcut(operation, version=str(plan.get("version") or ""))
-        result = execute_layout_build_plan(plan, redact_paths=redact)
-        result["compiled_shortcut"] = shortcut_receipt(
-            operation,
-            version=str(plan["version"]),
-            plan=plan,
-            validation_result=result.get("assertions") or {"status": result.get("status")},
-        )
-        return result
-
-    def _execute_layout_solve(self, request, context=None):
-        operation = request.operation
-        redact = bool(request.payload.get("redact_paths", True))
-        plan = request.payload.get("plan")
-        if not isinstance(plan, dict):
-            raise ValueError("layout.solve requires a structured plan object")
-        validate_shortcut(operation, version=str(plan.get("version") or ""))
-        result = execute_layout_solve_plan(plan, redact_paths=redact)
-        result["compiled_shortcut"] = shortcut_receipt(
-            operation,
-            version=str(plan["version"]),
-            plan=plan,
-            validation_result=result.get("validation") or {"status": result.get("status")},
-        )
-        return result
-
-    def _execute_model_apply(self, request, context=None):
-        operation = request.operation
-        redact = bool(request.payload.get("redact_paths", True))
-        plan = request.payload.get("plan")
-        if not isinstance(plan, dict):
-            raise ValueError("model.apply requires a structured plan object")
-        plan = dict(plan)
-        plan["redact_paths"] = redact
-        validate_shortcut(operation, version=str(plan.get("version") or ""))
-        result = execute_operation_plan(plan)
-        result["compiled_shortcut"] = shortcut_receipt(
-            operation,
-            version=str(plan["version"]),
-            plan=plan,
-            validation_result=result.get("assertions") or {"status": result.get("status")},
-        )
-        return result
-
-    def _execute_native_execute(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        plan = request.payload.get("plan")
-        if not isinstance(plan, dict):
-            raise ValueError("native.execute requires a governed native program plan")
-        binding = None
-        if plan.get("mode") == "live":
-            from .live_patch import _authorized_session
-
-            binding = _authorized_session(
-                resource_id=request.payload.get("resource_id"),
-                release_handle=request.payload.get("release_handle"),
-                context=request.target.get("_continuation_context")
-                or request.target.get("context"),
-                project=plan["scope"]["read_paths"][0],
-                version=plan["scope"]["selectors"]["version"],
-                design=plan["scope"]["selectors"]["design"],
-            )
-        result = execute_native_program(
-            plan,
-            redact_paths=redact,
-            binding=binding,
-            admission=getattr(context, "admission", None),
-        )
-        if (
-            request.target.get("context_id")
-            and result.get("status") == "passed"
-            and plan.get("mode") != "live"
-            and plan["runtime"] == _NATIVE_RUNTIME
-        ):
-            project = (
-                plan["scope"]["read_paths"][0]
-                if plan["effect"] == "observe"
-                else plan["scope"]["write_paths"][0]
-            )
-            continuation = request.target.get("_continuation_context")
-            if plan["effect"] != "observe" or not continuation:
-                continuation = store_context(
-                    {
-                        "connection_id": request.target.get("connection_id"),
-                        "profile": request.target.get("profile"),
-                        "project": str(Path(project).expanduser().resolve()),
-                        "project_name": Path(project).stem,
-                        "design": plan["scope"]["selectors"]["design"],
-                        "version": plan["scope"]["selectors"]["version"],
-                        "display": request.target.get("display") or os.environ.get("DISPLAY"),
-                    },
-                    connection_id=request.target.get("connection_id"),
-                )
-            result["eda_context"] = continuation
-            result["continuation_context"] = continuation
-            result["continuation_state"] = {
-                "content_bound": True,
-                "target_kind": "design",
-            }
-        return result
-
-    def _execute_workspace_begin(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        return begin_workspace(
-            source_project=self._value(request, "source", required=True),
-            workspace=self._value(request, "workspace", required=True),
-            adapter=self._value(request, "adapter", required=True),
-            version=self._value(request, "version", required=True),
-            design=self._value(request, "design", required=True),
-            profile=self._value(request, "profile"),
-            workspace_id=request.payload.get("workspace_id"),
-            source_fingerprint=request.payload.get("source_fingerprint"),
-            redact_paths=redact,
-        )
-
-    def _execute_workspace_status(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        workspace = self._value(request, "workspace", required=True)
-        return workspace_status(workspace, redact_paths=redact)
-
-    def _execute_workspace_reconcile(self, request, context=None):
-        redact = bool(request.payload.get("redact_paths", True))
-        workspace = self._value(request, "workspace", required=True)
-        patch = request.payload.get("patch")
-        if not isinstance(patch, dict):
-            raise ValueError("workspace.reconcile requires a structured patch object")
-        patch = dict(patch)
-        patch["redact_paths"] = redact
-        return reconcile_workspace(workspace, patch, redact_paths=redact)
-
-    def _execute_workspace_rollback(self, request, context=None):
-        operation = request.operation
-        redact = bool(request.payload.get("redact_paths", True))
-        workspace = self._value(request, "workspace", required=True)
-        revision = request.payload.get("expected_workspace_revision")
-        if not revision:
-            raise ValueError(f"{operation} requires expected_workspace_revision")
-        return rollback_workspace(
-            workspace,
-            expected_workspace_revision=revision,
-            redact_paths=redact,
-        )
-
-    def _execute_workspace_abort(self, request, context=None):
-        operation = request.operation
-        redact = bool(request.payload.get("redact_paths", True))
-        workspace = self._value(request, "workspace", required=True)
-        revision = request.payload.get("expected_workspace_revision")
-        if not revision:
-            raise ValueError(f"{operation} requires expected_workspace_revision")
-        return abort_workspace(
-            workspace,
-            expected_workspace_revision=revision,
-            redact_paths=redact,
-        )
-
-    def _execute_workspace_promote(self, request, context=None):
-        operation = request.operation
-        redact = bool(request.payload.get("redact_paths", True))
-        workspace = self._value(request, "workspace", required=True)
-        revision = request.payload.get("expected_workspace_revision")
-        if not revision:
-            raise ValueError(f"{operation} requires expected_workspace_revision")
-        return promote_workspace(
-            workspace,
-            output_project=request.payload["output"],
-            expected_workspace_revision=revision,
-            promotion_id=request.payload.get("promotion_id"),
-            redact_paths=redact,
-            retain_candidate=bool(request.payload.get("retain_candidate")),
-        )
+    # --- Manifest cache & patch store (always under agent_home()) ---
 
     @staticmethod
-    def _vnext_manifest_cache_path() -> Path:
-        return Path.home() / ".ansysem-agent" / "runtime" / "vnext-manifest-cache.json"
-
-    def _read_vnext_manifest_cache(
-        self, cache_key: str, *, ttl_seconds: float = 15.0
-    ) -> dict[str, Any] | None:
-        p = self._vnext_manifest_cache_path()
-        if not p.is_file():
+    def _read_manifest_cache(cache_key: str, *, ttl_seconds: float = 15.0) -> dict[str, Any] | None:
+        path = _manifest_cache_path()
+        if not path.is_file():
             return None
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return None
         if not isinstance(data, dict):
@@ -1140,175 +763,62 @@ class _AnsysAdapterBase:
             return None
         return manifest
 
-    def _write_vnext_manifest_cache(self, cache_key: str, manifest: dict[str, Any]) -> None:
-        p = self._vnext_manifest_cache_path()
+    @staticmethod
+    def _write_manifest_cache(cache_key: str, manifest: dict[str, Any]) -> None:
+        path = _manifest_cache_path()
         data: dict[str, Any] = {}
-        if p.is_file():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
+        if path.is_file():
+            with suppress(Exception):
+                loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     data = loaded
-            except Exception:
-                data = {}
         data[cache_key] = {"cached_at": time.time(), "manifest": manifest}
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
+        with suppress(Exception):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(p)
-        except Exception:
-            pass
-
-    def _invalidate_vnext_manifest_cache(self) -> None:
-        p = self._vnext_manifest_cache_path()
-        try:
-            if p.is_file():
-                p.unlink()
-        except Exception:
-            pass
-
-    def _execute_vnext_context(self, request, context=None):
-        del context
-
-        version = ""
-        try:
-            inst = select_installation(request.target.get("version"))
-            version = str(inst.version or "")
-        except Exception:
-            try:
-                from .discovery import discover_installations
-
-                found = discover_installations()
-                preferred = next((x for x in found if getattr(x, "executable", None)), None)
-                chosen = preferred or (found[0] if found else None)
-                version = str(getattr(chosen, "version", "") or "")
-            except Exception:
-                version = ""
-
-        from .popover_daemon import (
-            _load_batch_unlocked,
-            _write_private_json,
-            queue_flock,
-            staging_file_path,
-        )
-
-        display = request.target.get("display") or os.environ.get("DISPLAY")
-        staging_path = staging_file_path(display=display)
-        staged_batch = None
-        dismissed_ids = {
-            str(gid) for gid in ((request.payload or {}).get("dismissed_origin_ids") or []) if gid
-        }
-        with queue_flock(staging_path):
-            if staging_path.is_file():
-                staged_batch = _load_batch_unlocked(staging_path)
-            if (
-                dismissed_ids
-                and isinstance(staged_batch, dict)
-                and isinstance(staged_batch.get("groups"), list)
-            ):
-                orig_groups = staged_batch["groups"]
-                kept = [g for g in orig_groups if str(g.get("group_id") or "") not in dismissed_ids]
-                if len(kept) != len(orig_groups):
-                    for idx, grp in enumerate(kept, start=1):
-                        grp["label"] = f"#{idx}"
-                    staged_batch["groups"] = kept
-                    staged_batch["revision"] = int(staged_batch.get("revision") or 0) + 1
-                    staged_batch["updated_at"] = datetime.now(timezone.utc).isoformat()
-                    _write_private_json(staging_path, staged_batch)
-
-        fingerprints: dict[str, str] = {}
-        if isinstance(staged_batch, dict):
-            for group in staged_batch.get("groups") or []:
-                ws = str(group.get("workspace") or "").strip()
-                cv = str(group.get("cellview") or "").strip()
-                if ws and Path(ws).exists():
-                    try:
-                        from .project_bundle import bundle_content_sha256
-
-                        fingerprints[f"{ws}|{cv}"] = "sha256:" + bundle_content_sha256(Path(ws))
-                    except Exception:
-                        pass
-
-        active_session: dict[str, Any] = {
-            "profile": request.target.get("profile"),
-            "display": display,
-            "version": version,
-        }
-        if bool((request.payload or {}).get("include_manifest")):
-            ws_key = request.target.get("workspace") or ""
-            cv_key = request.target.get("cellview") or ""
-            cache_key = f"{display or ''}|{version}|{ws_key}|{cv_key}"
-            manifest = self._read_vnext_manifest_cache(cache_key)
-            if manifest is None:
-                try:
-                    raw_manifest = self._aedt_live_subprocess(
-                        request=request,
-                        req_payload={
-                            "action": "manifest",
-                            "workspace": (request.payload or {}).get("workspace")
-                            or request.target.get("workspace"),
-                            "cellview": (request.payload or {}).get("cellview")
-                            or request.target.get("cellview"),
-                        },
-                        wait_sec=15,
-                    )
-                    if isinstance(raw_manifest, dict) and raw_manifest.get("ok"):
-                        manifest = raw_manifest.get("design_manifest")
-                        if isinstance(manifest, dict):
-                            self._write_vnext_manifest_cache(cache_key, manifest)
-                except Exception:
-                    manifest = None
-            if isinstance(manifest, dict):
-                if manifest.get("project"):
-                    active_session["project"] = manifest["project"]
-                if manifest.get("project_path"):
-                    active_session["workspace"] = manifest["project_path"]
-                if manifest.get("design"):
-                    active_session["design"] = manifest["design"]
-                if manifest.get("cellview"):
-                    active_session["cellview"] = manifest["cellview"]
-                active_session["design_manifest"] = manifest
-
-        return {
-            "status": "passed",
-            "version": version,
-            "active_session": active_session,
-            "fingerprints": fingerprints,
-            "staged_batch": staged_batch,
-        }
+            os.replace(tmp, path)
 
     @staticmethod
-    def _vnext_patch_store_path() -> Path:
-        return Path.home() / ".ansysem-agent" / "runtime" / "vnext-patches.json"
+    def _invalidate_manifest_cache() -> None:
+        path = _manifest_cache_path()
+        with suppress(OSError):
+            if path.is_file():
+                path.unlink()
 
-    def _load_vnext_patches(self) -> dict[str, Any]:
-        p = self._vnext_patch_store_path()
-        if not p.is_file():
+    @staticmethod
+    def _load_patches() -> dict[str, Any]:
+        path = _patch_store_path()
+        if not path.is_file():
             return {}
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
 
-    def _save_vnext_patches(self, patches: dict[str, Any]) -> None:
-        p = self._vnext_patch_store_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
+    @staticmethod
+    def _save_patches(patches: dict[str, Any]) -> None:
+        path = _patch_store_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(patches, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        os.replace(tmp, path)
+
+    # --- Live AEDT gRPC subprocess (honors exact captured (pid, port)!) ---
 
     def _aedt_live_subprocess(
         self,
         *,
-        request,
+        target: Mapping[str, Any],
         req_payload: dict[str, Any],
         wait_sec: int = 60,
     ) -> dict[str, Any]:
-        """Run a fast synchronous inspect, live_patch, or rollback action on live AEDT gRPC."""
+        """Run a synchronous manifest, inspect, live_patch, or rollback action on live AEDT gRPC."""
+        want_version = target.get("eda_version") or target.get("version")
         inst = None
         try:
-            inst = select_installation(request.target.get("version"))
+            inst = select_installation(str(want_version) if want_version else None)
         except Exception:
             found = discover_installations()
             inst = next((x for x in found if getattr(x, "executable", None)), None) or (
@@ -1317,8 +827,9 @@ class _AnsysAdapterBase:
         if inst is None:
             raise RuntimeError("No Ansys AEDT installation found for live gRPC action")
 
-        version = str(getattr(inst, "version", "") or request.target.get("version") or "2026.1")
+        version = str(getattr(inst, "version", "") or want_version or "2026.1")
         inst_root = str(getattr(inst, "root", "") or "")
+        session_coords = self._extract_session_coords(target, req_payload)
         env = dict(os.environ)
         if inst_root:
             parts = version.split(".")
@@ -1328,40 +839,83 @@ class _AnsysAdapterBase:
             if os.name == "posix":
                 prev_ld = env.get("LD_LIBRARY_PATH", "")
                 env["LD_LIBRARY_PATH"] = inst_root + (os.pathsep + prev_ld if prev_ld else "")
-        if request.target.get("display"):
-            env.setdefault("DISPLAY", str(request.target["display"]))
+        if session_coords.get("display"):
+            env["DISPLAY"] = str(session_coords["display"])
 
         runner = """
-import contextlib, json, re, sys, time
+import contextlib, io, json, re, sys, time
 from pathlib import Path
 req_path, res_path = sys.argv[1], sys.argv[2]
 req = json.loads(open(req_path, encoding="utf-8").read())
 import ansys.aedt.core
 from ansys.aedt.core.generic.general_methods import active_sessions
-from eda_bridge_runtime.python_execution import execute_python
+from eda_bridge_runtime.python_execution import BoundedTextIO, execute_python
 
 want_ver = req.get("version") or "2026.1"
-found = None
-for ver in (want_ver, "2026.1", "2025.2", "2025.1", "2027.1"):
-    try:
-        sess = active_sessions(version=ver)
-    except Exception:
-        sess = {}
-    if sess:
-        pid, port = next(iter(sess.items()))
-        found = (ver, int(port), int(pid))
-        break
-if found is None:
-    raise RuntimeError("No live AEDT gRPC session is available")
+want_pid = req.get("session_pid")
+want_port = req.get("session_port")
 
-ver, port, pid = found
-desktop = ansys.aedt.core.Desktop(
-    new_desktop=False,
-    version=ver,
-    port=port,
-    aedt_process_id=pid,
-    close_on_exit=False,
-)
+if want_pid is not None and want_port is not None:
+    ver, port, pid = want_ver, int(want_port), int(want_pid)
+    desktop = ansys.aedt.core.Desktop(
+        new_desktop=False,
+        version=ver,
+        port=port,
+        aedt_process_id=pid,
+        close_on_exit=False,
+    )
+    actual_pid = int(desktop.odesktop.GetProcessID())
+    if actual_pid != pid:
+        with contextlib.suppress(Exception):
+            desktop.release_desktop(close_projects=False, close_desktop=False)
+        raise RuntimeError(
+            f"Requested AEDT session PID {pid} on port {port} "
+            f"does not match attached PID {actual_pid}"
+        )
+elif want_port is not None:
+    ver, port = want_ver, int(want_port)
+    desktop = ansys.aedt.core.Desktop(
+        new_desktop=False,
+        version=ver,
+        port=port,
+        close_on_exit=False,
+    )
+    pid = int(desktop.odesktop.GetProcessID())
+else:
+    found = None
+    for ver in (want_ver, "2026.1", "2025.2", "2025.1", "2027.1"):
+        try:
+            sess = active_sessions(version=ver)
+        except Exception:
+            sess = {}
+        if sess:
+            if want_pid is not None:
+                if int(want_pid) in sess:
+                    found = (ver, int(sess[int(want_pid)]), int(want_pid))
+                    break
+                for spid, sport in sess.items():
+                    if int(spid) == int(want_pid):
+                        found = (ver, int(sport), int(spid))
+                        break
+                if found is not None:
+                    break
+            else:
+                spid, sport = next(iter(sess.items()))
+                found = (ver, int(sport), int(spid))
+                break
+    if found is None:
+        if want_pid is not None:
+            raise RuntimeError(f"Requested AEDT session PID {want_pid} is not active")
+        raise RuntimeError("No live AEDT gRPC session is available")
+    ver, port, pid = found
+    desktop = ansys.aedt.core.Desktop(
+        new_desktop=False,
+        version=ver,
+        port=port,
+        aedt_process_id=pid,
+        close_on_exit=False,
+    )
+
 class _InspectApi:
     def __init__(self, app, desktop, pyaedt, reason=None):
         self.app = app
@@ -1380,13 +934,29 @@ class _InspectApi:
             names.update(dir(self.app))
         return sorted(names)
 
+def _run_user_code(source, api, ctx):
+    out_buf = BoundedTextIO(1048576)
+    err_buf = BoundedTextIO(1048576)
+    ns = {"__name__": "__eda_program__", "api": api, "ctx": ctx, "context": ctx, "result": {}}
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        exec(compile(source, "<eda-live-program>", "exec"), ns, ns)
+        fn = ns.get("run")
+        if callable(fn):
+            res = fn(api, dict(ctx))
+            if not isinstance(res, dict):
+                raise TypeError("run must return a JSON object")
+        else:
+            raw_res = ns.get("result")
+            res = raw_res if isinstance(raw_res, dict) else {"value": raw_res}
+    return res, out_buf.getvalue(), err_buf.getvalue()
+
 started = time.monotonic()
 try:
     action = req.get("action") or "inspect"
     raw_projs = desktop.project_list() if callable(desktop.project_list) else desktop.project_list
     open_projs = [str(p) for p in list(raw_projs or [])]
     cv = str(req.get("cellview") or "")
-    proj_name, design_name = (cv.split(":", 1) + [""])[:2] if ":" in cv else ("", "")
+    proj_name, design_name = (cv.split(":", 1) + [""])[:2] if ":" in cv else ("", cv)
     want_ws = str(req.get("workspace") or "").strip()
     if not proj_name and want_ws.lower().endswith(".aedt"):
         proj_name = Path(want_ws).stem
@@ -1394,7 +964,7 @@ try:
         raise RuntimeError(
             f"Project {proj_name!r} is not open in live AEDT (open projects: {open_projs}). "
             "To inspect completed copy_solve outputs, read the promoted artifact_root files "
-            "(summary.json / sparams.json / .sNp) instead of eda_inspect, or open the project."
+            "(summary.json / sparams.json / .sNp) instead of eda.inspect, or open the project."
         )
     if not proj_name:
         proj_name = open_projs[0] if open_projs else ""
@@ -1418,7 +988,7 @@ try:
     elif action in {"inspect", "live_patch"}:
         raise RuntimeError(
             f"Could not resolve open AEDT project/design "
-            f"(open projects: {open_projs}, cellview: {cv!r})."
+            f"(open projects: {open_projs}, design_or_cellview: {cv!r})."
         )
     if action == "rollback":
         rb_mode = req.get("rollback_mode")
@@ -1439,6 +1009,7 @@ try:
                 "rollback_mode": "aedt_undo",
                 "project": proj_name,
                 "design": design_name,
+                "detail": f"Undid last action on {proj_name}:{design_name}",
                 "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
             }
         elif rb_mode == "delete_branch":
@@ -1458,6 +1029,7 @@ try:
                 "rollback_mode": "delete_branch",
                 "project": proj_name,
                 "design": fallback or "",
+                "detail": f"Deleted branch design {branch_design!r} in {proj_name}",
                 "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
             }
         else:
@@ -1563,6 +1135,7 @@ try:
                             vars_out[str(vname)] = str(vm[vname].expression)
         out = {
             "ok": True,
+            "session": {"pid": pid, "port": port, "version": ver},
             "design_manifest": {
                 "open_projects": open_projs,
                 "project": proj_name,
@@ -1588,18 +1161,16 @@ try:
         src_cv = f"{proj_name}:{source_design}" if proj_name and source_design else cv
         ctx = {
             "workspace": req.get("workspace"),
+            "workspace_or_project": req.get("workspace"),
+            "design_or_cellview": design_name or cv,
             "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
             "source_cellview": src_cv,
-            "staged_batch": req.get("staged_batch"),
-            "groups": req.get("groups") or [],
+            "selection": req.get("selection") or [],
+            "branch_items": req.get("branch_items") or [],
+            "scope": req.get("scope"),
             "mode": action,
         }
-        prog_res = execute_python(
-            {"language": "python", "source": req["code"]},
-            api,
-            ctx,
-            max_output_bytes=1048576,
-        )
+        prog_res, stdout_text, stderr_text = _run_user_code(req["code"], api, ctx)
         val_res = None
         val_code = req.get("validate_code")
         if isinstance(val_code, str) and val_code.strip():
@@ -1620,11 +1191,14 @@ try:
                 raise RuntimeError(f"AEDT live validation failed: {val_res}")
         out = {
             "ok": True,
+            "session": {"pid": pid, "port": port, "version": ver},
             "project": proj_name,
             "design": design_name,
             "source_design": source_design,
             "branch_name": branch_name,
             "cellview": ctx["cellview"],
+            "stdout": stdout_text,
+            "stderr": stderr_text,
             "program_result": prog_res,
             "validation_result": val_res,
             "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
@@ -1634,7 +1208,12 @@ finally:
     with contextlib.suppress(Exception):
         desktop.release_desktop(close_projects=False, close_desktop=False)
 """
-        payload = {"version": version, **req_payload}
+        payload = {
+            "version": version,
+            "session_pid": session_coords["pid"],
+            "session_port": session_coords["port"],
+            **req_payload,
+        }
         with tempfile.TemporaryDirectory(prefix="aedt-live-") as tmpdir:
             tdir = Path(tmpdir)
             req_file = tdir / "req.json"
@@ -1644,7 +1223,7 @@ finally:
                 [sys.executable, "-c", runner, str(req_file), str(res_file)],
                 cwd=tempfile.gettempdir(),
                 env=env,
-                timeout=max(5, wait_sec),
+                timeout=max(5, int(wait_sec)),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1655,72 +1234,324 @@ finally:
                 raise RuntimeError(f"AEDT {action_name} failed (rc={proc.returncode}): {err_tail}")
             return json.loads(res_file.read_text(encoding="utf-8"))
 
-    def _execute_vnext_inspect(
-        self,
-        *,
-        request,
-        code: str,
-        summary: str,
-        patch_id: str,
-        workspace: Any,
-        cellview: str,
-    ) -> dict[str, Any]:
-        staged_batch = request.payload.get("staged_batch")
-        groups = (
-            list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
+    # --- Docs root resolution helper ---
+
+    @staticmethod
+    def _resolve_docs_root(
+        target: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> tuple[Path | None, str | None]:
+        explicit_root = payload.get("docs_root") or target.get("docs_root")
+        eda_version = (
+            payload.get("eda_version")
+            or payload.get("version")
+            or target.get("eda_version")
+            or target.get("version")
         )
-        wait_sec = int(request.payload.get("wait_seconds") or 60)
+        version_str = str(eda_version) if eda_version else None
+        if explicit_root:
+            return (Path(str(explicit_root)).expanduser().resolve(), version_str)
+        configured = os.environ.get("ANSYSEM_DOC_ROOT")
+        if configured:
+            return (Path(configured).expanduser().resolve(), version_str)
+        selector = payload.get("instance") or target.get("instance") or version_str
+        try:
+            installation = select_installation(str(selector) if selector else None)
+        except Exception:
+            return (None, version_str)
+        version_str = version_str or installation.version
+        discovered = installation.docs_root or discover_docs_root(installation.root)
+        if not discovered:
+            return (None, version_str)
+        return (Path(discovered).expanduser().resolve(), version_str)
+
+    # --- 13 Canonical Operations ---
+
+    def op_bridge_info(self, request: RequestV2) -> dict[str, Any]:
+        target = self._hydrate_target(request.target)
+        installs = discover_installations()
+        eda_versions = sorted({inst.version for inst in installs if inst.version})
+
+        # Discover live sessions fast from recent context refs without importing PyAEDT.
+        seen_sessions: dict[tuple[int | None, int | None], dict[str, Any]] = {}
+        for ref in list_context_refs(limit=50):
+            sess = ref.get("session") if isinstance(ref.get("session"), dict) else {}
+            pid = sess.get("pid")
+            port = sess.get("port")
+            if pid and _pid_is_alive(int(pid)):
+                key = (int(pid), int(port) if port is not None else None)
+                if key not in seen_sessions:
+                    seen_sessions[key] = {
+                        "pid": int(pid),
+                        "port": int(port) if port is not None else None,
+                        "display": sess.get("display"),
+                        "session_id": sess.get("session_id"),
+                        "eda": ref.get("eda"),
+                        "eda_version": ref.get("eda_version"),
+                        "workspace_or_project": ref.get("workspace_or_project"),
+                        "design_or_cellview": ref.get("design_or_cellview"),
+                    }
+        sessions = list(seen_sessions.values())
+
+        manifest: dict[str, Any] | None = None
+        if bool(request.payload.get("include_manifest")):
+            ws, cv = self._extract_workspace_and_cellview(target, request.payload)
+            coords = self._extract_session_coords(target, request.payload)
+            cache_key = (
+                f"{coords.get('display') or ''}|{coords.get('pid') or ''}|"
+                f"{coords.get('port') or ''}|{ws or ''}|{cv}"
+            )
+            manifest = self._read_manifest_cache(cache_key)
+            if manifest is None:
+                try:
+                    raw = self._aedt_live_subprocess(
+                        target=target,
+                        req_payload={
+                            "action": "manifest",
+                            "workspace": ws,
+                            "cellview": cv,
+                        },
+                        wait_sec=min(int(request.timeout_seconds or 30), 30),
+                    )
+                    if isinstance(raw, dict) and raw.get("ok"):
+                        candidate = raw.get("design_manifest")
+                        if isinstance(candidate, dict):
+                            manifest = candidate
+                            self._write_manifest_cache(cache_key, manifest)
+                        live_sess = raw.get("session")
+                        if isinstance(live_sess, dict) and live_sess.get("pid"):
+                            lkey = (int(live_sess["pid"]), live_sess.get("port"))
+                            if lkey not in seen_sessions:
+                                sessions.insert(
+                                    0,
+                                    {
+                                        "pid": int(live_sess["pid"]),
+                                        "port": live_sess.get("port"),
+                                        "display": coords.get("display")
+                                        or os.environ.get("DISPLAY"),
+                                        "eda_version": live_sess.get("version"),
+                                        "workspace_or_project": (manifest or {}).get(
+                                            "project_path"
+                                        ),
+                                        "design_or_cellview": (manifest or {}).get("design"),
+                                    },
+                                )
+                except Exception:
+                    manifest = None
+
+        data: dict[str, Any] = {
+            "bridge": BRIDGE_NAME,
+            "bridge_version": __version__,
+            "eda": "ansysem",
+            "eda_versions": eda_versions,
+            "hostname": socket.gethostname(),
+            "sessions": sessions,
+            "capabilities": {
+                "operations": sorted(CANONICAL_OPS),
+                "runtimes": sorted(BACKENDS),
+                "live_patch_rollback": ["aedt_undo", "delete_branch"],
+                "copy_solve_detached": True,
+            },
+            "prompt_hint": (
+                "Ansys Electronics Desktop bridge (HFSS, HFSS 3D Layout, PyAEDT, PyEDB). "
+                "In eda.copy_solve use context['helpers'].configure_discrete_sweep(...) and "
+                "solve_and_extract_sparams(...); read summary.json/sparams.json from artifact_root."
+            ),
+        }
+        if manifest is not None:
+            data["manifest"] = manifest
+        return data
+
+    def op_context_list(self, request: RequestV2) -> dict[str, Any]:
+        limit = int(request.payload.get("limit") or 20)
+        refs = list_context_refs(limit=limit)
+        summaries = [
+            {
+                "id": ref.get("id"),
+                "uri": ref.get("uri"),
+                "label": ref.get("label"),
+                "markdown": ref.get("markdown"),
+                "eda": ref.get("eda"),
+                "eda_version": ref.get("eda_version"),
+                "hostname": ref.get("hostname"),
+                "captured_at": ref.get("captured_at"),
+                "scope": ref.get("scope"),
+                "workspace_or_project": ref.get("workspace_or_project"),
+                "design_or_cellview": ref.get("design_or_cellview"),
+                "editor": ref.get("editor"),
+                "session": ref.get("session"),
+                "selection_count": len(ref.get("selection") or []),
+                "branch_items_count": len(ref.get("branch_items") or []),
+            }
+            for ref in refs
+        ]
+        latest_id = summaries[0]["id"] if summaries else None
+        return {"contexts": summaries, "latest_id": latest_id}
+
+    def op_context_get(self, request: RequestV2) -> dict[str, Any]:
+        raw_ids = request.payload.get("ids")
+        if raw_ids is None and request.payload.get("id") is not None:
+            raw_ids = [request.payload["id"]]
+        if not isinstance(raw_ids, list):
+            raise ValueError("context.get requires payload.ids list")
+        found: dict[str, Any] = {}
+        missing: list[str] = []
+        for raw in raw_ids:
+            text = str(raw or "").strip()
+            cid = normalize_context_id(text)
+            if cid is None:
+                missing.append(text)
+                continue
+            record = load_context_ref(cid)
+            if record is None:
+                missing.append(cid)
+            else:
+                found[cid] = record
+        return {"contexts": found, "missing": missing}
+
+    def op_docs_status(self, request: RequestV2) -> dict[str, Any]:
+        root, version = self._resolve_docs_root(request.target, request.payload)
+        if root is None:
+            return {
+                "ready": False,
+                "eda_version": version,
+                "doc_count": 0,
+                "docs_root": None,
+                "building": False,
+            }
+        st = docs_status(root)
+        doc_count = 0
+        building = False
+        md_root = Path(st["markdown_root"])
+        if st["status"] == "ready" and md_root.is_dir():
+            doc_count = sum(1 for _ in md_root.rglob("*.md"))
+        partition = hashlib.sha256(f"{root}\0{version or 'unknown'}".encode()).hexdigest()[:24]
+        cache = agent_home(ensure=False) / "docs" / partition
+        pid_file = cache / "builder.pid"
+        if pid_file.is_file():
+            with suppress(OSError, ValueError):
+                building = _pid_is_alive(int(pid_file.read_text(encoding="utf-8").strip()))
+        current_file = cache / "current.json"
+        if current_file.is_file():
+            with suppress(OSError, ValueError):
+                state = json.loads(current_file.read_text(encoding="utf-8"))
+                doc_count = max(doc_count, int(state.get("document_count") or 0))
+                if not state.get("build_complete", True):
+                    building = True
+        return {
+            "ready": st["status"] == "ready",
+            "eda_version": version,
+            "doc_count": doc_count,
+            "docs_root": str(root),
+            "building": building,
+        }
+
+    def op_docs_query(self, request: RequestV2) -> dict[str, Any]:
+        query = str(request.payload.get("query") or "").strip()
+        if not query:
+            raise ValueError("docs.query requires payload.query")
+        limit = int(request.payload.get("limit") or 6)
+        root, version = self._resolve_docs_root(request.target, request.payload)
+        if root is None:
+            return {"hits": []}
+        res = query_docs(
+            root,
+            query,
+            module=request.payload.get("module"),
+            limit=limit,
+            version=version,
+        )
+        hits = []
+        for item in res.get("results") or []:
+            hit = dict(item)
+            if "path" not in hit and item.get("source_ref"):
+                hit["path"] = item["source_ref"]
+            hits.append(hit)
+        return {"hits": hits}
+
+    def op_docs_get(self, request: RequestV2) -> dict[str, Any]:
+        doc_path = str(
+            request.payload.get("path") or request.payload.get("source_ref") or ""
+        ).strip()
+        if not doc_path:
+            raise ValueError("docs.get requires payload.path")
+        root, version = self._resolve_docs_root(request.target, request.payload)
+        if root is None:
+            raise ValueError("No AnsysEM documentation root is configured")
+        res = get_doc(
+            root,
+            doc_path,
+            focus=request.payload.get("focus"),
+            max_chars=int(request.payload.get("max_chars") or 4000),
+            version=version,
+        )
+        return {
+            "path": res["source_ref"],
+            "content": res["excerpt"],
+            "truncated": bool(res["truncated"]),
+        }
+
+    def op_docs_symbol(self, request: RequestV2) -> dict[str, Any]:
+        from .sdk_docs import describe
+
+        query = str(request.payload.get("query") or "").strip()
+        if not query:
+            raise ValueError("docs.symbol requires payload.query")
+        res = describe(
+            query,
+            sdk=str(request.payload.get("sdk") or "all"),
+            limit=int(request.payload.get("limit") or 6),
+        )
+        return {"symbols": list(res.get("results") or [])}
+
+    def op_eda_inspect(self, request: RequestV2) -> dict[str, Any]:
+        code = str(request.payload.get("code") or "")
+        if not code.strip():
+            raise ValueError("eda.inspect requires payload.code")
+        target = self._hydrate_target(request.target)
+        ws, cv = self._extract_workspace_and_cellview(target, request.payload)
+        wait_sec = int(request.payload.get("timeout_seconds") or request.timeout_seconds or 60)
         out = self._aedt_live_subprocess(
-            request=request,
+            target=target,
             req_payload={
                 "action": "inspect",
-                "workspace": workspace,
-                "cellview": cellview,
-                "staged_batch": staged_batch,
-                "groups": groups,
+                "workspace": ws,
+                "cellview": cv,
+                "selection": target.get("selection") or [],
+                "branch_items": target.get("branch_items") or [],
+                "scope": target.get("scope"),
                 "code": code,
             },
             wait_sec=wait_sec,
         )
-        return {
-            "status": "passed",
-            "state": "passed",
-            "mode": "inspect",
-            "patch_id": patch_id,
-            "workspace": workspace,
-            "cellview": out.get("cellview") or cellview,
-            "diff_summary": summary,
-            "rollback_mode": "none",
-            "rollback_ready": False,
-            "program_result": out.get("program_result"),
+        data: dict[str, Any] = {
+            "stdout": str(out.get("stdout") or ""),
+            "stderr": str(out.get("stderr") or ""),
+            "result": out.get("program_result"),
         }
+        if out.get("artifacts"):
+            data["artifacts"] = out["artifacts"]
+        return data
 
-    def _execute_vnext_live_patch(
-        self,
-        *,
-        request,
-        code: str,
-        validate_code: Any,
-        summary: str,
-        patch_id: str,
-        workspace: Any,
-        cellview: str,
-        branch_name: str | None,
-    ) -> dict[str, Any]:
-        staged_batch = request.payload.get("staged_batch")
-        groups = (
-            list((staged_batch or {}).get("groups") or []) if isinstance(staged_batch, dict) else []
-        )
-        wait_sec = int(request.payload.get("wait_seconds") or 60)
+    def op_eda_live_patch(self, request: RequestV2) -> dict[str, Any]:
+        code = str(request.payload.get("code") or "")
+        if not code.strip():
+            raise ValueError("eda.live_patch requires payload.code")
+        target = self._hydrate_target(request.target)
+        ws, cv = self._extract_workspace_and_cellview(target, request.payload)
+        branch_name = str(request.payload.get("branch_name") or "").strip() or None
+        validate_code = request.payload.get("validate_code")
+        patch_id = str(request.payload.get("patch_id") or f"patch_{uuid.uuid4().hex[:10]}")
+        wait_sec = int(request.payload.get("timeout_seconds") or request.timeout_seconds or 60)
         out = self._aedt_live_subprocess(
-            request=request,
+            target=target,
             req_payload={
                 "action": "live_patch",
-                "workspace": workspace,
-                "cellview": cellview,
+                "workspace": ws,
+                "cellview": cv,
                 "branch_name": branch_name,
-                "staged_batch": staged_batch,
-                "groups": groups,
+                "selection": target.get("selection") or [],
+                "branch_items": target.get("branch_items") or [],
+                "scope": target.get("scope"),
                 "code": code,
                 "validate_code": validate_code,
             },
@@ -1732,184 +1563,58 @@ finally:
             None
             if branch_name
             else (
-                "AEDT Revert invokes odesign.Undo() once (exact for single-step variable edits; "
-                "for multi-step geometry edits use branch_design for atomic rollback)."
+                "AEDT rollback invokes odesign.Undo() once (exact for single-step variable edits; "
+                "for multi-step geometry edits pass branch_name for atomic rollback)."
             )
         )
-        patches = self._load_vnext_patches()
+        coords = self._extract_session_coords(target, request.payload)
+        live_sess = out.get("session") if isinstance(out.get("session"), dict) else {}
+        patches = self._load_patches()
         patches[patch_id] = {
             "project": out.get("project") or "",
             "design": out.get("design") or "",
             "source_design": out.get("source_design") or "",
             "branch_name": out.get("branch_name"),
-            "cellview": out.get("cellview") or cellview,
+            "cellview": out.get("cellview") or cv,
             "rollback_mode": rb_mode,
             "rollback_scope": rb_scope,
+            "session": {
+                "pid": live_sess.get("pid") or coords.get("pid"),
+                "port": live_sess.get("port") or coords.get("port"),
+                "display": coords.get("display"),
+            },
+            "eda_version": live_sess.get("version") or target.get("eda_version"),
         }
-        self._save_vnext_patches(patches)
-        self._invalidate_vnext_manifest_cache()
-        return {
-            "status": "passed",
-            "state": "passed",
-            "mode": "live_patch",
+        self._save_patches(patches)
+        self._invalidate_manifest_cache()
+        data: dict[str, Any] = {
             "patch_id": patch_id,
-            "workspace": workspace,
-            "cellview": out.get("cellview") or cellview,
-            "diff_summary": summary,
             "rollback_mode": rb_mode,
             "rollback_scope": rb_scope,
-            **({"rollback_warning": rb_warning} if rb_warning else {}),
-            "rollback_ready": True,
-            "program_result": out.get("program_result"),
-            "validation_result": out.get("validation_result"),
-            "elapsed_ms": out.get("elapsed_ms"),
+            "stdout": str(out.get("stdout") or ""),
+            "result": out.get("program_result"),
         }
+        if rb_warning:
+            data["rollback_warning"] = rb_warning
+        if branch_name:
+            data["branch_name"] = branch_name
+        return data
 
-    def _execute_vnext_run(self, request, context=None):
-        mode = str(request.payload.get("mode") or "")
-        code = str(request.payload.get("code") or "")
-        validate_code = request.payload.get("validate_code")
-        summary = str(request.payload.get("summary") or request.purpose)
-        patch_id = str(request.payload.get("patch_id") or f"vnext-{request.run_id[-12:]}")
-        workspace = request.payload.get("workspace")
-        cellview = str(request.payload.get("cellview") or "").strip()
-        branch_name = str(request.payload.get("branch_name") or "").strip() or None
-
-        if mode == "inspect":
-            return self._execute_vnext_inspect(
-                request=request,
-                code=code,
-                summary=summary,
-                patch_id=patch_id,
-                workspace=workspace,
-                cellview=cellview,
-            )
-
-        if mode == "live_patch":
-            return self._execute_vnext_live_patch(
-                request=request,
-                code=code,
-                validate_code=validate_code,
-                summary=summary,
-                patch_id=patch_id,
-                workspace=workspace,
-                cellview=cellview,
-                branch_name=branch_name,
-            )
-
-        if mode == "copy_solve":
-            if not workspace:
-                raise ValueError(
-                    "AnsysEM copy_solve requires a workspace/project path (.aedt or .aedb)"
-                )
-            source = Path(str(workspace)).expanduser().resolve()
-            inst = select_installation(request.target.get("version"))
-            version = str(inst.version)
-            is_edb = source.suffix.lower() == ".aedb"
-            if is_edb:
-                runtime_name = "ansys.pyedb"
-                exec_mode = "offline"
-                resource_kind = "edb-database"
-                output_path = source.parent / f"{source.stem}_{patch_id}.aedb"
-                from .native_program import _fingerprint
-
-                src_fp = _fingerprint(source, resource_kind)
-                selectors = {"version": version}
-            else:
-                runtime_name = "ansys.pyaedt.hfss3dlayout"
-                exec_mode = "background"
-                resource_kind = "aedt-project"
-                output_path = source.parent / f"{source.stem}_{patch_id}.aedt"
-                from .project_bundle import bundle_content_sha256
-
-                src_fp = bundle_content_sha256(source)
-                design_name = (
-                    cellview.split(":", 1)[-1]
-                    if ":" in cellview
-                    else (cellview or _infer_aedt_design_name(source) or "HFSS3DLayout1")
-                )
-                selectors = {"version": version, "design": design_name}
-
-            artifact_output = source.parent / f"{source.stem}_{patch_id}_artifacts"
-            val_source = (
-                str(validate_code)
-                if isinstance(validate_code, str) and validate_code.strip()
-                else "def validate(api, context):\n    return {'status': 'passed'}\n"
-            )
-            plan = {
-                "schema_version": "eda.native-program/v1",
-                "runtime": runtime_name,
-                "mode": exec_mode,
-                "effect": "mutate",
-                "program": {"language": "python", "source": code},
-                "scope": {
-                    "resource_kind": resource_kind,
-                    "selectors": selectors,
-                    "read_paths": [str(source)],
-                    "write_paths": [str(output_path), str(artifact_output)],
-                    "artifacts": ["summary.json"],
-                },
-                "transaction": {
-                    "strategy": "adapter_staging",
-                    "source_fingerprints": {str(source): src_fp},
-                    "fresh_reopen": True,
-                    "promotion": "on_validation",
-                },
-                "validation": {
-                    "program": {"language": "python", "source": val_source},
-                    "required_artifacts": ["summary.json"],
-                },
-                "limits": {
-                    "timeout_seconds": max(
-                        30,
-                        min(
-                            86400,
-                            int(request.payload.get("max_runtime_seconds") or 3600),
-                        ),
-                    ),
-                    "stall_timeout_seconds": (
-                        900
-                        if request.payload.get("stall_timeout_seconds") is None
-                        else max(0, min(86400, int(request.payload["stall_timeout_seconds"])))
-                    ),
-                    "max_output_bytes": 1048576,
-                },
-            }
-            result = execute_native_program(
-                plan,
-                redact_paths=False,
-                admission=context.admission if context is not None else None,
-            )
-            promoted_art = str(result.get("artifact_root") or artifact_output)
-            return {
-                "status": "passed",
-                "state": "passed",
-                "patch_id": patch_id,
-                "workspace": str(output_path),
-                "output_workspace": str(output_path),
-                "artifact_root": promoted_art,
-                "diff_summary": summary,
-                "rollback_mode": "none",
-                "rollback_ready": False,
-                "program_result": result.get("program_result"),
-                "validation_result": result.get("validation_result"),
-                "metrics": (result.get("validation_result") or {}).get("metrics")
-                or (result.get("program_result") or {}).get("metrics"),
-                "evidence_paths": [str(output_path), promoted_art],
-            }
-
-        raise ValueError(f"Unsupported AnsysEM vnext.run mode: {mode!r}")
-
-    def _execute_vnext_rollback(self, request, context=None):
-        del context
+    def op_eda_rollback(self, request: RequestV2) -> dict[str, Any]:
         patch_id = str(request.payload.get("patch_id") or "").strip()
-        patches = self._load_vnext_patches()
+        if not patch_id:
+            raise ValueError("eda.rollback requires payload.patch_id")
+        patches = self._load_patches()
         record = patches.get(patch_id)
         if not record:
-            pid_label = patch_id or request.payload.get("job_id")
-            raise ValueError(f"AnsysEM patch {pid_label!r} has no recorded live rollback state.")
+            raise ValueError(f"AnsysEM patch {patch_id!r} has no recorded live rollback state.")
+        target = self._hydrate_target(request.target)
+        if not target.get("session") and isinstance(record.get("session"), dict):
+            target["session"] = dict(record["session"])
+        if not target.get("eda_version") and record.get("eda_version"):
+            target["eda_version"] = record["eda_version"]
         out = self._aedt_live_subprocess(
-            request=request,
+            target=target,
             req_payload={
                 "action": "rollback",
                 "rollback_mode": record["rollback_mode"],
@@ -1917,101 +1622,151 @@ finally:
                 "branch_name": record.get("branch_name"),
                 "source_design": record.get("source_design") or "",
             },
-            wait_sec=60,
+            wait_sec=int(request.timeout_seconds or 60),
         )
         patches.pop(patch_id, None)
-        self._save_vnext_patches(patches)
-        self._invalidate_vnext_manifest_cache()
+        self._save_patches(patches)
+        self._invalidate_manifest_cache()
         return {
-            "status": "passed",
-            "rolled_back": bool(out.get("rolled_back", True)),
             "patch_id": patch_id,
+            "rolled_back": bool(out.get("rolled_back", True)),
             "rollback_mode": out.get("rollback_mode") or record["rollback_mode"],
-            "elapsed_ms": out.get("elapsed_ms", 0.0),
+            "detail": str(out.get("detail") or f"Rolled back {patch_id}"),
         }
 
-    def _execute_vnext_job_status(self, request, context=None):
-        del context
-        imports = _runtime_imports()
-        store = imports["JobStore"](default_jobs_path())
-        store.recover_orphans()
-        job_id = str(request.payload["job_id"])
-        job = store.get(job_id)
-        latest_progress = None
-        for ev in reversed(store.events(job_id)):
-            detail = ev.get("detail") or {}
-            if detail.get("event") == "job.progress" and isinstance(detail.get("progress"), dict):
-                latest_progress = detail["progress"]
-                break
-        elapsed_seconds = None
-        try:
-            started_dt = datetime.fromisoformat(str(job["created_at"]))
-            end_dt = (
-                datetime.fromisoformat(str(job["updated_at"]))
-                if job["state"] in {"passed", "failed", "cancelled", "uncertain", "orphaned"}
-                else datetime.now(timezone.utc)
-            )
-            elapsed_seconds = round(max(0.0, (end_dt - started_dt).total_seconds()), 1)
-        except Exception:
-            elapsed_seconds = None
-        result_envelope = job.get("result") or {}
-        inner_data = ((result_envelope.get("result") or {}).get("data")) or {}
-        if isinstance(inner_data.get("bridge"), dict):
-            inner_data = inner_data["bridge"]
-        return {
-            "status": "passed",
-            "job_id": job["job_id"],
-            "state": job["state"],
-            "diff_summary": inner_data.get("diff_summary"),
-            "progress": latest_progress,
-            "elapsed_seconds": elapsed_seconds,
-            "metrics": inner_data.get("metrics"),
-            "artifacts": (result_envelope.get("result") or {}).get("artifacts", []),
-            "evidence_paths": inner_data.get("evidence_paths") or [],
-            **(
-                {"output_workspace": inner_data["output_workspace"]}
-                if inner_data.get("output_workspace")
-                else {}
-            ),
-            **(
-                {"artifact_root": inner_data["artifact_root"]}
-                if inner_data.get("artifact_root")
-                else {}
-            ),
-            "program_result": inner_data.get("program_result"),
-            "validation_result": inner_data.get("validation_result"),
-            "rollback_mode": inner_data.get("rollback_mode", "none"),
-            "rollback_ready": bool(inner_data.get("rollback_ready", False)),
-            "error": result_envelope.get("error"),
-        }
+    def execute_copy_solve_sync(
+        self,
+        request: RequestV2,
+        *,
+        admission: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run isolated copy_solve (called inside the detached worker process)."""
+        code = str(request.payload.get("code") or "")
+        if not code.strip():
+            raise ValueError("eda.copy_solve requires payload.code")
+        target = self._hydrate_target(request.target)
+        ws, cv = self._extract_workspace_and_cellview(target, request.payload)
+        if not ws:
+            raise ValueError("eda.copy_solve requires target.workspace_or_project (.aedt or .aedb)")
+        source = Path(ws).expanduser().resolve()
+        want_version = target.get("eda_version") or target.get("version")
+        inst = select_installation(str(want_version) if want_version else None)
+        version = str(inst.version or want_version or "2026.1")
+        patch_id = str(request.payload.get("patch_id") or f"patch_{uuid.uuid4().hex[:10]}")
+        stage_dir = request.payload.get("stage_dir")
 
-
-def build_runtime(ledger_path: str | Path):
-    imports = _runtime_imports()
-    Adapter = imports["Adapter"]
-
-    class AnsysAdapter(_AnsysAdapterBase, Adapter):
-        pass
-
-    runtime = imports["Runtime"](imports["ExecutionLedger"](ledger_path))
-    runtime.register("ansys-electronics-desktop", AnsysAdapter())
-    return runtime
-
-
-class DurableAnsysService(DurableService):
-    def __init__(self, jobs_path, ledger_path, *, profile_id=None):
-        self.profile_id = profile_id
-        super().__init__(
-            jobs_path,
-            ledger_path,
-            runtime_factory=build_runtime,
-            worker_command=self._worker_command,
+        requested_design = cv.split(":", 1)[-1] if ":" in cv else (cv or None)
+        runtime_name, exec_mode, resource_kind, design_name = detect_copy_solve_runtime(
+            source,
+            requested_design=requested_design,
+            target=target,
+            explicit_runtime=request.payload.get("runtime"),
         )
 
-    def _worker_command(self, request, job_id):
+        if resource_kind == "edb-database":
+            output_path = source.parent / f"{source.stem}_{patch_id}.aedb"
+            from .native_program import _fingerprint
+
+            src_fp = _fingerprint(source, resource_kind)
+            selectors: dict[str, Any] = {"version": version}
+        else:
+            output_path = source.parent / f"{source.stem}_{patch_id}.aedt"
+            from .project_bundle import bundle_content_sha256
+
+            src_fp = bundle_content_sha256(source)
+            selectors = {"version": version}
+            if design_name:
+                selectors["design"] = design_name
+
+        artifact_output = source.parent / f"{source.stem}_{patch_id}_artifacts"
+        validate_code = request.payload.get("validate_code")
+        val_source = (
+            str(validate_code)
+            if isinstance(validate_code, str) and validate_code.strip()
+            else "def validate(api, context):\n    return {'status': 'passed'}\n"
+        )
+        plan = {
+            "schema_version": "eda.native-program/v1",
+            "runtime": runtime_name,
+            "mode": exec_mode,
+            "effect": "mutate",
+            "program": {"language": "python", "source": code},
+            "scope": {
+                "resource_kind": resource_kind,
+                "selectors": selectors,
+                "read_paths": [str(source)],
+                "write_paths": [str(output_path), str(artifact_output)],
+                "artifacts": ["summary.json"],
+            },
+            "transaction": {
+                "strategy": "adapter_staging",
+                "source_fingerprints": {str(source): src_fp},
+                "fresh_reopen": True,
+                "promotion": "on_validation",
+            },
+            "validation": {
+                "program": {"language": "python", "source": val_source},
+                "required_artifacts": ["summary.json"],
+            },
+            "limits": {
+                "timeout_seconds": max(
+                    30,
+                    min(86400, int(request.payload.get("max_runtime_seconds") or 3600)),
+                ),
+                "stall_timeout_seconds": (
+                    900
+                    if request.payload.get("stall_timeout_seconds") is None
+                    else max(0, min(86400, int(request.payload["stall_timeout_seconds"])))
+                ),
+                "max_output_bytes": 1048576,
+            },
+        }
+        result = execute_native_program(
+            plan,
+            redact_paths=False,
+            admission=admission,
+            stage_root=stage_dir,
+        )
+        promoted_art = str(result.get("artifact_root") or artifact_output)
+        return {
+            "patch_id": patch_id,
+            "runtime": runtime_name,
+            "workspace": str(output_path),
+            "output_workspace": str(output_path),
+            "artifact_root": promoted_art,
+            "program_result": result.get("program_result"),
+            "validation_result": result.get("validation_result"),
+            "metrics": (result.get("validation_result") or {}).get("metrics")
+            or (result.get("program_result") or {}).get("metrics"),
+            "artifacts": [str(output_path), promoted_art],
+        }
+
+
+class DurableAnsysService:
+    """Protocol v2 request router and detached copy_solve job supervisor."""
+
+    def __init__(
+        self,
+        jobs_path: str | Path | None = None,
+        ledger_path: str | Path | None = None,
+        *,
+        profile_id: str | None = None,
+    ):
+        self.jobs_path = Path(jobs_path or default_jobs_path()).resolve()
+        self.ledger_path = Path(ledger_path or default_ledger_path()).resolve()
+        self.profile_id = profile_id
+        self.store = V2JobStore(self.jobs_path)
+        self.adapter = AnsysBridgeAdapter()
+        self.spawn = _spawn_detached_worker
+
+    def close(self) -> None:
+        self.store.close()
+
+    def _worker_command(self, request: RequestV2, job_id: str) -> list[str]:
         command = [sys.executable, "-m", "ansysem_agent_bridge.cli"]
-        if request.target.get("profile"):
-            command.extend(["--profile", str(request.target["profile"])])
+        profile = request.target.get("profile") or self.profile_id
+        if profile:
+            command.extend(["--profile", str(profile)])
         return command + [
             "runtime",
             "worker",
@@ -2023,119 +1778,325 @@ class DurableAnsysService(DurableService):
             job_id,
         ]
 
-    def prepare_request(self, request):
-        if request.target.get("eda") != "ansys-electronics-desktop":
-            raise ValueError("request target is not Ansys Electronics Desktop")
-        return self._with_default_profile(self._resolve_context(request))
-
-    def should_detach(self, request):
-        if request.operation == "vnext.run" and str((request.payload or {}).get("mode") or "") in {
-            "inspect",
-            "live_patch",
-        }:
-            return False
-        return not (
-            request.operation
-            in {
-                "runtime.capabilities",
-                "runtime.run_receipt",
-                "design.live_patch",
-                "design.live_finalize",
-                "vnext.context",
-                "vnext.inspect",
-                "vnext.rollback",
-                "vnext.job_status",
-            }
-            or request.operation.startswith(("docs.", "experience."))
-        )
-
-    def _with_default_profile(self, request):
-        if not self.profile_id or request.target.get("profile"):
-            return request
-        from eda_bridge_runtime import RequestEnvelope
-
-        data = request.to_dict()
-        data["target"] = {**request.target, "profile": self.profile_id}
-        return RequestEnvelope.from_dict(data)
+    @staticmethod
+    def should_detach(request: RequestV2) -> bool:
+        return request.operation == "eda.copy_solve"
 
     @staticmethod
-    def _resolve_context(request):
-        token = request.target.get("context")
-        if not token:
-            return request
-        from eda_bridge_runtime import EDAContext, RequestEnvelope
+    def copy_solve_resource_key(request: RequestV2, patch_id: str) -> str:
+        ws = (
+            request.payload.get("workspace_or_project")
+            or request.payload.get("workspace")
+            or request.target.get("workspace_or_project")
+            or request.target.get("workspace")
+            or request.target.get("project")
+            or "unresolved"
+        )
+        canonical = (
+            os.path.normcase(str(Path(str(ws)).expanduser().resolve()))
+            if ws != "unresolved"
+            else "unresolved"
+        )
+        return f"ansysem:copy_solve:{canonical}:{patch_id}"
 
-        context = EDAContext.decode(str(token))
-        if context.eda != "ansys-electronics-desktop":
-            raise ValueError("EDA context does not belong to Ansys Electronics Desktop")
-        context_id = str(context.locator.get("context_id") or "")
-        if not context_id or any(
-            char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
-            for char in context_id
-        ):
-            raise ValueError("invalid AnsysEM context id")
-        path = agent_home() / "runtime" / "contexts" / f"{context_id}.json"
-        if not path.is_file():
-            raise ValueError("AnsysEM context is unavailable on this host")
-        import json
-
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if record.get("generation") != context.generation:
-            raise ValueError("AnsysEM context is stale; copy it again from AEDT")
-        record_target = record.get("target")
-        if not isinstance(record_target, dict):
-            raise ValueError("AnsysEM context target record is invalid")
-        for field in _CONTEXT_IDENTITY_FIELDS:
-            supplied = request.target.get(field)
-            recorded = record_target.get(field)
-            if supplied is not None and recorded is not None and supplied != recorded:
-                raise ValueError(f"Explicit {field} conflicts with the AnsysEM context")
-        data = request.to_dict()
-        data["target"] = {
-            **record_target,
-            **{key: value for key, value in request.target.items() if key != "context"},
-            "eda": "ansys-electronics-desktop",
-            "context_id": context_id,
-            "_continuation_context": str(token),
-        }
-        if (
-            request.operation == "native.execute"
-            and request.payload.get("plan", {}).get("mode") != "live"
-        ):
-            bound_target, binding = _verified_content_binding(record)
-            payload = dict(data["payload"])
-            payload["plan"] = _materialize_context_native_plan(
-                payload.get("plan"), target=bound_target, binding=binding
+    def _op_job_status(self, request: RequestV2) -> dict[str, Any]:
+        self.store.recover_orphans()
+        job_id = str(request.payload.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job.status requires payload.job_id")
+        job = self.store.get(job_id)
+        latest_progress: dict[str, Any] | None = None
+        for ev in reversed(self.store.events(job_id)):
+            detail = ev.get("detail") or {}
+            if detail.get("event") == "job.progress" and isinstance(detail.get("progress"), dict):
+                latest_progress = detail["progress"]
+                break
+        elapsed_seconds: float | None = None
+        try:
+            started_dt = datetime.fromisoformat(str(job["created_at"]).replace("Z", "+00:00"))
+            end_dt = (
+                datetime.fromisoformat(str(job["updated_at"]).replace("Z", "+00:00"))
+                if job["status"] in {"completed", "failed", "cancelled"}
+                else datetime.now(timezone.utc)
             )
-            data["payload"] = payload
-        return RequestEnvelope.from_dict(data)
+            elapsed_seconds = round(max(0.0, (end_dt - started_dt).total_seconds()), 1)
+        except Exception:
+            elapsed_seconds = None
+        stage = (latest_progress or {}).get("phase") or job["status"]
+        percent = (latest_progress or {}).get("percent")
+        data: dict[str, Any] = {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "progress": latest_progress,
+            "percent": percent,
+            "stage": stage,
+            "elapsed_seconds": elapsed_seconds,
+        }
+        if job.get("result") is not None:
+            data["result"] = job["result"]
+            if isinstance(job["result"], dict) and job["result"].get("artifacts"):
+                data["artifacts"] = job["result"]["artifacts"]
+        if job.get("error") is not None:
+            data["error"] = job["error"]
+        return data
+
+    def _op_job_cancel(self, request: RequestV2) -> dict[str, Any]:
+        job_id = str(request.payload.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job.cancel requires payload.job_id")
+        reason = str(request.payload.get("reason") or "Cancelled by user")
+        job = self.store.cancel(job_id, reason)
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "cancelled": True,
+        }
+
+    def _submit_copy_solve(self, request: RequestV2, started: float) -> ResponseV2:
+        target = self.adapter._hydrate_target(request.target)
+        ws, _ = self.adapter._extract_workspace_and_cellview(target, request.payload)
+        patch_id = str(request.payload.get("patch_id") or f"patch_{uuid.uuid4().hex[:10]}")
+        if ws:
+            stage_parent = Path(ws).expanduser().resolve().parent
+        else:
+            stage_parent = runtime_state_dir() / "native-stages"
+        stage_dir = str(request.payload.get("stage_dir") or (stage_parent / f".native-{patch_id}"))
+        enriched = RequestV2(
+            operation=request.operation,
+            target=target,
+            payload=request.payload,
+            request_id=request.request_id,
+            timeout_seconds=request.timeout_seconds,
+            idempotency_key=request.idempotency_key,
+            created_at=request.created_at,
+        )
+        job = self.store.submit(enriched, patch_id=patch_id, stage_dir=stage_dir)
+        spawned = any(
+            ev["detail"].get("event") == "worker.spawned" for ev in self.store.events(job["job_id"])
+        )
+        if job["status"] == "queued" and not spawned:
+            self.spawn(
+                self._worker_command(enriched, job["job_id"]),
+                job_id=job["job_id"],
+                log_path=self.jobs_path.parent / "job-logs" / f"{job['job_id']}.log",
+                store=self.store,
+            )
+            job = self.store.get(job["job_id"])
+        elapsed_ms = int(round((time.monotonic() - started) * 1000))
+        if job["status"] in {"queued", "running"}:
+            return ResponseV2(
+                request_id=request.request_id,
+                ok=True,
+                status="accepted",
+                job_id=job["job_id"],
+                data={
+                    "patch_id": job["patch_id"],
+                    "job_id": job["job_id"],
+                    "stage_dir": job["stage_dir"],
+                },
+                error=None,
+                duration_ms=elapsed_ms,
+            )
+        ok = job["status"] == "completed"
+        return ResponseV2(
+            request_id=request.request_id,
+            ok=ok,
+            status=job["status"],
+            job_id=job["job_id"],
+            data=job["result"] if isinstance(job.get("result"), dict) else {},
+            error=job.get("error"),
+            duration_ms=elapsed_ms,
+        )
+
+    def handle(self, request: RequestV2) -> ResponseV2:
+        started = time.monotonic()
+        try:
+            op = request.operation
+            if op not in CANONICAL_OPS:
+                raise ValueError(f"Unsupported Protocol v2 operation: {op!r}")
+            if op == "eda.copy_solve":
+                return self._submit_copy_solve(request, started)
+            dispatch_map = {
+                "bridge.info": self.adapter.op_bridge_info,
+                "context.list": self.adapter.op_context_list,
+                "context.get": self.adapter.op_context_get,
+                "docs.status": self.adapter.op_docs_status,
+                "docs.query": self.adapter.op_docs_query,
+                "docs.get": self.adapter.op_docs_get,
+                "docs.symbol": self.adapter.op_docs_symbol,
+                "job.status": self._op_job_status,
+                "job.cancel": self._op_job_cancel,
+                "eda.inspect": self.adapter.op_eda_inspect,
+                "eda.live_patch": self.adapter.op_eda_live_patch,
+                "eda.rollback": self.adapter.op_eda_rollback,
+            }
+            data = dispatch_map[op](request)
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            return ResponseV2(
+                request_id=request.request_id,
+                ok=True,
+                status="completed",
+                job_id=None,
+                data=data,
+                error=None,
+                duration_ms=elapsed_ms,
+            )
+        except Exception as exc:
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            return ResponseV2(
+                request_id=request.request_id,
+                ok=False,
+                status="failed",
+                job_id=None,
+                data={},
+                error=_error_object(exc),
+                duration_ms=elapsed_ms,
+            )
+
+
+def serve_json_lines_v2(
+    input_stream: TextIO,
+    output_stream: TextIO,
+    service: DurableAnsysService,
+) -> None:
+    for line in input_stream:
+        if not line.strip():
+            continue
+        data: dict[str, Any] = {}
+        try:
+            loaded = json.loads(line)
+            if not isinstance(loaded, dict):
+                raise ValueError("Runtime frame must be a JSON object")
+            data = loaded
+            if data.get("protocol") == HANDSHAKE_PROTOCOL:
+                if data.get("version") != PROTOCOL_VERSION and PROTOCOL_VERSION not in (
+                    data.get("versions") or []
+                ):
+                    raise ValueError(f"Unsupported handshake version: {data.get('version')!r}")
+                response_dict: dict[str, Any] = handshake_response()
+            else:
+                req = RequestV2.from_dict(data)
+                response_dict = service.handle(req).to_dict()
+        except Exception as exc:
+            response_dict = ResponseV2(
+                request_id=str(data.get("request_id") or f"req_{uuid.uuid4().hex[:12]}"),
+                ok=False,
+                status="failed",
+                job_id=None,
+                data={},
+                error=_error_object(exc),
+                duration_ms=0,
+            ).to_dict()
+        output_stream.write(
+            json.dumps(response_dict, ensure_ascii=False, separators=(",", ":")) + "\n"
+        )
+        output_stream.flush()
 
 
 def serve(
     jobs_path: str | Path,
     ledger_path: str | Path,
-    input_stream,
-    output_stream,
+    input_stream: TextIO,
+    output_stream: TextIO,
     *,
     profile_id: str | None = None,
 ) -> None:
-    # Upgrade the remembered, owned UI entries before serving new requests. Never
-    # launch AEDT or guess a different PersonalLib from a transport connection.
+    """Serve Protocol v2 JSON-lines over stdio, upgrading configured add-ins first."""
     from .context_addin import reconcile_configured
 
     try:
         reconcile_configured(profile_id)
     except (OSError, RuntimeError, ValueError, ImportError) as exc:
-        import sys
-
         print(f"Context Add-in needs repair: {exc}", file=sys.stderr)
-    imports = _runtime_imports()
     service = DurableAnsysService(jobs_path, ledger_path, profile_id=profile_id)
-    imports["serve_json_lines"](input_stream, output_stream, service.handle)
+    try:
+        serve_json_lines_v2(input_stream, output_stream, service)
+    finally:
+        service.close()
 
 
-def run_worker(jobs_path: str | Path, ledger_path: str | Path, job_id: str):
-    imports = _runtime_imports()
-    store = imports["JobStore"](jobs_path)
-    runtime = build_runtime(ledger_path)
-    return imports["run_job_worker"](store, job_id, runtime.execute)
+def run_worker(jobs_path: str | Path, ledger_path: str | Path, job_id: str) -> ResponseV2:
+    """Execute one queued detached copy_solve job and write its terminal status."""
+    del ledger_path
+    started = time.monotonic()
+    store = V2JobStore(jobs_path)
+    job = store.get(job_id)
+    if job["status"] != "queued":
+        raise ValueError(f"Job {job_id} is not runnable from status {job['status']}")
+    store.transition(job_id, "running", detail={"event": "worker.started", "pid": os.getpid()})
+    request = store.request(job_id)
+    adapter = AnsysBridgeAdapter()
+
+    lease_db = _leases_db_path()
+    leases_store = LeaseStore(lease_db)
+    resource_key = DurableAnsysService.copy_solve_resource_key(request, job["patch_id"])
+    lease = leases_store.acquire(resource_key, job_id)
+    stop_hb = threading.Event()
+
+    def _renew_loop() -> None:
+        while not stop_hb.wait(20.0):
+            with suppress(Exception):
+                leases_store.renew(lease, ttl_seconds=90)
+
+    hb = threading.Thread(target=_renew_loop, daemon=True)
+    hb.start()
+    admission = {"store": str(lease_db), "leases": [lease.__dict__]}
+
+    try:
+        with (
+            cancellation_scope(lambda: store.cancellation_requested(job_id)),
+            progress_scope(
+                lambda info: store.record_event(
+                    job_id, {"event": "job.progress", "progress": dict(info)}
+                )
+            ),
+        ):
+            result_data = adapter.execute_copy_solve_sync(request, admission=admission)
+        elapsed_ms = int(round((time.monotonic() - started) * 1000))
+        store.transition(
+            job_id,
+            "completed",
+            detail={"event": "job.completed"},
+            result=result_data,
+        )
+        return ResponseV2(
+            request_id=request.request_id,
+            ok=True,
+            status="completed",
+            job_id=job_id,
+            data=result_data,
+            error=None,
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        elapsed_ms = int(round((time.monotonic() - started) * 1000))
+        facts = error_facts(exc)
+        cancelled = facts.get("code") == "cancelled" or (
+            not facts.get("execution_uncertain") and store.cancellation_requested(job_id)
+        )
+        err_obj = _error_object(exc)
+        terminal = "cancelled" if cancelled else "failed"
+        store.transition(
+            job_id,
+            terminal,
+            detail={"event": f"job.{terminal}", "error": err_obj},
+            error=None if cancelled else err_obj,
+        )
+        return ResponseV2(
+            request_id=request.request_id,
+            ok=False,
+            status=terminal,
+            job_id=job_id,
+            data={},
+            error=None if cancelled else err_obj,
+            duration_ms=elapsed_ms,
+        )
+    finally:
+        stop_hb.set()
+        with suppress(Exception):
+            hb.join(timeout=1.0)
+        with suppress(Exception):
+            leases_store.release(lease)
+        with suppress(Exception):
+            leases_store.connection.close()
+        store.close()

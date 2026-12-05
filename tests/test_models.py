@@ -1,33 +1,14 @@
-from ansysem_agent_bridge.models import (
-    CapabilityDescriptor,
-    CapabilityState,
-    TargetIdentity,
-    state_revision,
-)
+from ansysem_agent_bridge import Installation, __version__
 
 
-def test_state_revision_is_stable() -> None:
-    payload = {"b": 2, "a": 1}
-    assert state_revision(payload) == state_revision({"a": 1, "b": 2})
-    assert len(state_revision(payload)) == 64
-
-
-def test_target_identity_redacts_project_path() -> None:
-    target = TargetIdentity(host="host", platform="Linux", project_path="/private/example.aedt")
-    assert target.to_dict(redact_paths=True)["project_path"] == "example.aedt"
-
-
-def test_capability_descriptor_has_separate_state_dimensions() -> None:
-    descriptor = CapabilityDescriptor(
-        capability_id="example",
-        category="test",
-        safety="safe",
-        lanes=("host",),
-        mutates=False,
-        latency_class="fast",
-        requirements=(),
-        state=CapabilityState(True, True, False, True, True, "missing target", ("select target",)),
-    ).to_dict()
-    assert descriptor["state"]["declared"] is True
-    assert descriptor["state"]["available"] is False
-    assert descriptor["state"]["reason"] == "missing target"
+def test_package_version_and_installation_model() -> None:
+    assert __version__ == "0.5.0a1"
+    inst = Installation(
+        instance_id="aedt-2026-1-00000000",
+        root="/opt/ansys/v261/aedt",
+        version="2026.1",
+        executable="/opt/ansys/v261/aedt/ansysedt",
+        source="config",
+    )
+    assert inst.to_dict()["version"] == "2026.1"
+    assert inst.to_dict()["docs_root"] is None

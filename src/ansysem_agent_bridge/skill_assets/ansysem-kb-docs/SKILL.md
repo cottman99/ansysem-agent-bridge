@@ -5,21 +5,20 @@ description: "Retrieve version-matched evidence from a configured local Ansys El
 
 # AnsysEM KB Docs
 
-Use Runtime typed operations `docs.status`, `docs.query`, and `docs.get` as the
+Use the unified `eda.docs` MCP tool (`status`, `query`, `get`, `symbol`) as the
 normal path. Documentation and generated indexes stay on the AEDT host and are
-not redistributed by this Skill. The public `ansysem-agent docs` commands
-remain setup and direct diagnostic interfaces.
+not redistributed by this Skill. The public `ansysem-agent docs` commands remain
+setup and direct diagnostic interfaces.
 
 For Bridge setup, project identity, live AEDT state, bounded execution, or
-session lifetime, use `$ansysem-agent-bridge`. A pure documentation request
+session handling, use `$ansysem-agent-bridge`. A pure documentation request
 must not launch AEDT.
 
 ## Query
 
-Submit a version-bound `docs.query` through Runtime's `eda.read` lane when the
-request already names the API, symbol, or task. Runtime obtains operation metadata when needed. Use
-`docs.status` only for setup, missing-index, or version ambiguity. The
-equivalent direct CLI is:
+Submit a version-bound `eda.docs` (`action="query"` or `action="symbol"`) call
+when the request already names the API, symbol, or task. Use `action="status"`
+only for setup, missing-index, or version ambiguity. The equivalent direct CLI is:
 
 ```text
 ansysem-agent --pretty doctor
@@ -28,7 +27,7 @@ ansysem-agent --pretty docs query "<exact symbol or task>" --module <module> --l
 ```
 
 Select an explicit installation when several are configured. Do not assume the
-newest version. Treat each returned `source_ref`, module, source kind, and
+newest version. Treat each returned `path`/`source_ref`, module, source kind, and
 validation status as evidence metadata.
 
 If the bounded result is insufficient, expand one returned source:
@@ -58,7 +57,8 @@ model prerequisites, and version differences before recommending a fallback.
 
 - Documentation evidence does not prove that the selected runtime exposes or
   successfully executes a symbol.
-- A readable `.aedt` file does not prove that its `.aedb` bundle is complete.
+- Pure 3D HFSS `.aedt` projects are standalone; HFSS 3D Layout projects pair
+  `.aedt` with `.aedb/edb.def`.
 - A visible port or geometry object does not prove electrical or solver-side
   correctness.
 - Route live validation to `$ansysem-agent-bridge` and report the remaining
