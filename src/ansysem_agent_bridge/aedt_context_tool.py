@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import json
 import os
 import re
@@ -24,8 +25,13 @@ DEFAULT_MCP_SERVER_NAME = "eda-bridge-runtime"
 DEFAULT_COPY_LINK_FORMAT = "mcp-resource"
 VALID_COPY_LINK_FORMATS: tuple[str, ...] = ("mcp-resource", "eda", "at")
 CONTEXT_ID_RE = re.compile(r"^[a-z0-9]{6,16}$")
+_MCP_RESOURCE_LINK_RE = re.compile(
+    r"^\[([^\]\n]+)\]\((mcp-resource://([^/\s)]+)/([^\s)?]+)(?:\?[^\s)]*)?)\)$"
+)
+_EDA_LINK_RE = re.compile(r"^\[([^\]\n]+)\]\((eda://c/([a-z0-9]{6,16}))\)$")
 _MCP_RESOURCE_URI_RE = re.compile(r"\bmcp-resource://([^/\s)]+)/([^\s)?]+)(?:\?[^\s)]*)?")
 _EDA_URI_RE = re.compile(r"\beda://c/([a-z0-9]{6,16})\b")
+_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 CONTEXT_RETENTION_KEEP = 200
 CONTEXT_RETENTION_PRUNE_THRESHOLD = 220
 _VALID_SCOPES = frozenset({"selection", "design", "workspace", "project", "branch", "dds"})
@@ -75,6 +81,74 @@ def format_copy_link(
     encoded_server = urllib.parse.quote(eff_server, safe="")
     encoded_uri = urllib.parse.quote(uri, safe="")
     return f"[{clean_label}](mcp-resource://{encoded_server}/{encoded_uri})"
+
+
+def copy_html_enabled() -> bool:
+    """Return True unless ``EDA_COPY_HTML`` explicitly opts out of companion HTML."""
+    return os.environ.get("EDA_COPY_HTML", "").strip().lower() not in _FALSE_ENV_VALUES
+
+
+def build_copy_html(copy_text: str, *, server_name: str | None = None) -> str | None:
+    """Build a fallback-preserving Codex ``resourceMention`` HTML span for a copied link."""
+    if not copy_html_enabled():
+        return None
+    raw = str(copy_text or "").strip()
+    if not raw:
+        return None
+    eff_server = (
+        server_name or os.environ.get("EDA_MCP_SERVER_NAME") or DEFAULT_MCP_SERVER_NAME
+    ).strip() or DEFAULT_MCP_SERVER_NAME
+    title = ""
+    server = eff_server
+    resource_uri = ""
+    mcp_match = _MCP_RESOURCE_LINK_RE.fullmatch(raw)
+    if mcp_match is not None:
+        title = mcp_match.group(1).strip()
+        server = urllib.parse.unquote(mcp_match.group(3)).strip() or eff_server
+        resource_uri = urllib.parse.unquote(mcp_match.group(4)).strip()
+    else:
+        eda_match = _EDA_LINK_RE.fullmatch(raw)
+        if eda_match is None:
+            return None
+        title = eda_match.group(1).strip()
+        resource_uri = eda_match.group(2).strip()
+    if not (title and server and resource_uri.startswith("eda://")):
+        return None
+    return (
+        "<span"
+        f' resource-mention-resource-uri="{_html.escape(resource_uri, quote=True)}"'
+        f' resource-mention-server="{_html.escape(server, quote=True)}"'
+        f' resource-mention-title="{_html.escape(title, quote=True)}"'
+        ">"
+        f"{_html.escape(raw, quote=False)}"
+        "</span>"
+    )
+
+
+def _build_windows_cf_html(html_fragment: str) -> bytes:
+    """Encode an HTML fragment into Microsoft's UTF-8 ``CF_HTML`` clipboard format."""
+    prefix = b"<html><body><!--StartFragment-->"
+    frag = html_fragment.encode("utf-8")
+    suffix = b"<!--EndFragment--></body></html>"
+    header_tpl = (
+        "Version:0.9\r\n"
+        "StartHTML:{start_html:010d}\r\n"
+        "EndHTML:{end_html:010d}\r\n"
+        "StartFragment:{start_frag:010d}\r\n"
+        "EndFragment:{end_frag:010d}\r\n"
+    )
+    dummy = header_tpl.format(start_html=0, end_html=0, start_frag=0, end_frag=0).encode("ascii")
+    start_html = len(dummy)
+    start_frag = start_html + len(prefix)
+    end_frag = start_frag + len(frag)
+    end_html = end_frag + len(suffix)
+    header = header_tpl.format(
+        start_html=start_html,
+        end_html=end_html,
+        start_frag=start_frag,
+        end_frag=end_frag,
+    ).encode("ascii")
+    return header + prefix + frag + suffix + b"\x00"
 
 
 def normalize_context_id(raw: str) -> str | None:
@@ -416,7 +490,7 @@ def _desktop_identity(*, scope: str = "auto") -> dict[str, Any]:
         desktop.release_desktop(close_projects=False, close_on_exit=False)
 
 
-def _copy_windows_clipboard(text: str) -> bool:
+def _copy_windows_clipboard(text: str, *, html: str | None = None) -> bool:
     try:
         import ctypes
         from ctypes import wintypes
@@ -434,28 +508,48 @@ def _copy_windows_clipboard(text: str) -> bool:
         user32.OpenClipboard.argtypes = [wintypes.HWND]
         user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
         user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterClipboardFormatW.restype = wintypes.UINT
+
+        def _alloc(raw: bytes) -> int:
+            h = kernel32.GlobalAlloc(gmem_moveable, len(raw))
+            if not h:
+                return 0
+            p = kernel32.GlobalLock(h)
+            if not p:
+                kernel32.GlobalFree(h)
+                return 0
+            try:
+                ctypes.memmove(p, raw, len(raw))
+            finally:
+                kernel32.GlobalUnlock(h)
+            return int(h)
 
         data = (text + "\0").encode("utf-16-le")
-        if not user32.OpenClipboard(None):
+        hmem = _alloc(data)
+        if not hmem:
             return False
-        hmem = None
+        cf_html = 0
+        hhtml = 0
+        if html:
+            cf_html = int(user32.RegisterClipboardFormatW("HTML Format"))
+            if cf_html:
+                hhtml = _alloc(_build_windows_cf_html(html))
+
+        if not user32.OpenClipboard(None):
+            kernel32.GlobalFree(hmem)
+            if hhtml:
+                kernel32.GlobalFree(hhtml)
+            return False
         try:
             user32.EmptyClipboard()
-            hmem = kernel32.GlobalAlloc(gmem_moveable, len(data))
-            if not hmem:
-                return False
-            ptr = kernel32.GlobalLock(hmem)
-            if not ptr:
-                kernel32.GlobalFree(hmem)
-                return False
-            try:
-                ctypes.memmove(ptr, data, len(data))
-            finally:
-                kernel32.GlobalUnlock(hmem)
             if not user32.SetClipboardData(cf_unicodetext, hmem):
                 kernel32.GlobalFree(hmem)
+                if hhtml:
+                    kernel32.GlobalFree(hhtml)
                 return False
-            hmem = None
+            if cf_html and hhtml and not user32.SetClipboardData(cf_html, hhtml):
+                kernel32.GlobalFree(hhtml)
             return True
         finally:
             user32.CloseClipboard()
@@ -505,7 +599,7 @@ def _copy_text(text: str) -> None:
                 process.stdout.close()
         return
 
-    if _copy_windows_clipboard(text):
+    if _copy_windows_clipboard(text, html=build_copy_html(text)):
         return
     import tkinter
 
