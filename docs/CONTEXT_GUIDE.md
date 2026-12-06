@@ -1,4 +1,4 @@
-# Ansys Electronics Desktop Context Guide (`v0.5.0a4`)
+# Ansys Electronics Desktop Context Guide (`v0.5.0a5`)
 
 ## Single-Action `Copy for AI` Workflow
 
@@ -22,7 +22,9 @@
 | :---: | :---: |
 | ![Codex Desktop App two-step @ picker](assets/readme/v05-codex-at-picker.png) | ![DeepSeek Harness @ picker](assets/readme/v05-dsh-at-picker.png) |
 
-> **Codex vs DSH quick rule (`v0.5.0a4`):** In **Codex Desktop App & Codex VS Code**, BOTH **`@` → `EDA Bridge Runtime`** AND **`Ctrl+V` paste** (via fallback-preserving `CF_HTML` / `/ui` `COPY`; opt-out `EDA_COPY_HTML=0`) insert native clickable `resourceMention` cards. In **DeepSeek Harness**, both `@` and `Ctrl+V` paste collapse immediately into blue inline chips (zero HTML side effect).
+> **2-line daily rule (`v0.5.0a5`, Windows / macOS / Linux controllers):**
+> - **DeepSeek Harness (`DSH`)**: both `@` and `Ctrl+V` paste collapse immediately into blue inline chips everywhere (local or over `mstsc`/RDP/VNC).
+> - **Codex Desktop App & Codex VS Code**: local AEDT `Ctrl+V` (`CF_HTML`, opt-out `EDA_COPY_HTML=0`), `/ui` `COPY`, `--mirror-remote-clipboard`, and **`@` → `EDA Bridge Runtime`** insert native clickable `resourceMention` cards; over remote desktop (`mstsc`/RDP/VNC), plain `Ctrl+V` still resolves cleanly via `eda.context`, or type **`@` → `EDA Bridge Runtime`** (newest capture on top) for a card.
 
 ## Add-in Maintenance
 

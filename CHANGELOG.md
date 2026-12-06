@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0a5 - 2026-12-06
+
+- Clarify bilingual `README.md`, `README.zh-CN.md`, and `docs/CONTEXT_GUIDE.md` with the 5-scenario Codex card table, 2-line daily rule (local vs `/ui` vs remote desktop `mstsc`/RDP/VNC plain-text forwarding), and Windows / macOS / Linux controller support.
+- Require `eda-bridge-runtime>=0.5.0a5,<0.6` (which adds Linux Wayland `wl-copy` support alongside Windows, macOS `pbcopy`, and Linux X11 `xclip`/`xsel`).
+
 ## 0.5.0a4 - 2026-12-06
 
 - **Dual-format fallback-preserving clipboard in AEDT `Copy for AI` (`aedt_context_tool.py`)**: Write both UTF-16 `CF_UNICODETEXT` and companion Microsoft `CF_HTML` (`<span resource-mention-resource-uri="eda://c/<id>" resource-mention-server="..." resource-mention-title="...">[Label](mcp-resource://…)</span>`) on Windows (`opt-out` via `EDA_COPY_HTML=0`).
