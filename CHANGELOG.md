@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0a4 - 2026-12-06
+
+- **Dual-format fallback-preserving clipboard in AEDT `Copy for AI` (`aedt_context_tool.py`)**: Write both UTF-16 `CF_UNICODETEXT` and companion Microsoft `CF_HTML` (`<span resource-mention-resource-uri="eda://c/<id>" resource-mention-server="..." resource-mention-title="...">[Label](mcp-resource://…)</span>`) on Windows (`opt-out` via `EDA_COPY_HTML=0`).
+  - `Ctrl+V` pasting into **Codex Desktop App & Codex VS Code** now collapses directly into native clickable `resourceMention` cards, with zero side effects on DeepSeek Harness (`DSH`), Claude Desktop, ZCode, WorkBuddy, or CLIs.
+- Require `eda-bridge-runtime>=0.5.0a4,<0.6`.
+
 ## 0.5.0a3 - 2026-12-06
 
 - Fix live `validate_code` rejecting normal return dicts lacking a magic `"status": "passed"` key (preventing false rollback in live AEDT sessions).
