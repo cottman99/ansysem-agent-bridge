@@ -46,7 +46,7 @@ def test_protocol_v2_handshake_and_fast_ops_over_stdio(tmp_path: Path) -> None:
         "protocol": "eda-runtime.handshake/v2",
         "version": 2,
         "bridge": "ansysem",
-        "bridge_version": "0.5.0a6",
+        "bridge_version": "0.6.0a1",
         "fast_ops": list(FAST_OPS),
     }
     assert lines[1]["protocol"] == "eda-runtime.response/v2"
@@ -54,7 +54,7 @@ def test_protocol_v2_handshake_and_fast_ops_over_stdio(tmp_path: Path) -> None:
     assert lines[1]["status"] == "completed"
     assert "bridge" in lines[1]["data"]
     assert lines[1]["data"]["bridge"] == "ansysem"
-    assert lines[1]["data"]["bridge_version"] == "0.5.0a6"
+    assert lines[1]["data"]["bridge_version"] == "0.6.0a1"
     assert set(lines[1]["data"]["capabilities"]["operations"]) == CANONICAL_OPS
     assert lines[2]["ok"] is True
     assert lines[2]["data"] == {"contexts": [], "latest_id": None}
@@ -250,4 +250,4 @@ def test_cli_serve_keeps_protocol_v2_on_real_stdout(tmp_path: Path) -> None:
     assert handshake["protocol"] == "eda-runtime.handshake/v2"
     assert handshake["version"] == 2
     assert handshake["bridge"] == "ansysem"
-    assert handshake["bridge_version"] == "0.5.0a6"
+    assert handshake["bridge_version"] == "0.6.0a1"
