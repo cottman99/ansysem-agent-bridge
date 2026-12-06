@@ -4,4 +4,4 @@ from .models import Installation
 
 __all__ = ["Installation"]
 
-__version__ = "0.5.0a6"
+__version__ = "0.6.0a1"

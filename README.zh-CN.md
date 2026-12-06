@@ -20,9 +20,9 @@
   <img src="docs/assets/readme/v05-dsh-inline-chips.png" alt="DeepSeek Harness 对话框中混用本地 Keysight ADS 与远程 SSH HFSS 原生行内胶囊" width="820">
 </p>
 
-**AnsysEM Agent Bridge（`v0.5.0a6`）** 是面向 **Ansys Electronics Desktop（AEDT）** 的开源 **MCP Python 自动化桥接器**，在 **Windows 与 Linux** 宿主机上全面支持**独立 3D HFSS（`.aedt`）**、**HFSS 3D Layout（`.aedt` + `.aedb`）**、**PyAEDT** 与 **PyEDB**。
+**AnsysEM Agent Bridge（`v0.6.0a1`）** 是面向 **Ansys Electronics Desktop（AEDT）** 的开源 **MCP Python 自动化桥接器**，在 **Windows 与 Linux** 宿主机上全面支持**独立 3D HFSS（`.aedt`）**、**HFSS 3D Layout（`.aedt` + `.aedb`）**、**PyAEDT** 与 **PyEDB**。
 
-搭配 [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime)（`>=0.5.0a5,<0.6`，Protocol v2），将运行在 **Windows、macOS 或 Linux** 主控端上的 **11 款实机核验 AI 客户端**（涵盖 **Codex Desktop & VS Code**、**DeepSeek Harness**、**Claude Desktop / Code**、**Gemini CLI**、**OpenCode**、**VS Code Chat** 等）严格绑定到捕获的 `(pid, port)` 精确 AEDT 实例，支持直连原工程实时修改、零复制原位后台仿真与按需有界隔离副本。
+搭配 [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime)（`>=0.5.0a5,<0.7`，Protocol v2），将运行在 **Windows、macOS 或 Linux** 主控端上的 **11 款实机核验 AI 客户端**（涵盖 **Codex Desktop & VS Code**、**DeepSeek Harness**、**Claude Desktop / Code**、**Gemini CLI**、**OpenCode**、**VS Code Chat** 等）严格绑定到捕获的 `(pid, port)` 精确 AEDT 实例，支持直连原工程实时修改、零复制原位后台仿真与按需有界隔离副本。
 
 ---
 
@@ -87,7 +87,7 @@ flowchart LR
 
 ```console
 # 1. 连带依赖安装 ansysem-agent-bridge 与 eda-runtime（Protocol v2）
-pipx install --include-deps "ansysem-agent-bridge==0.5.0a6"
+pipx install --include-deps "ansysem-agent-bridge==0.6.0a1"
 
 # 2. 显式绑定目标 AEDT 安装路径（绝不静默误选其他版本）
 ansysem-agent --pretty setup \
@@ -104,16 +104,16 @@ eda-runtime doctor --probe
 正常就绪时 `eda-runtime doctor --probe` 输出如下：
 
 ```text
-[OK] hfss-local    local · ansysem_agent_bridge 0.5.0a6 · eda-bridge.protocol/v2 (13 ops)
+[OK] hfss-local    local · ansysem_agent_bridge 0.6.0a1 · eda-bridge.protocol/v2 (13 ops)
 ```
 
 ### 场景 B — 本地主控端（Windows / macOS / Linux）+ 远程 Linux AEDT 服务器（SSH）
 
-1. **在远程 Linux AEDT 服务器上**：执行 `pipx install "ansysem-agent-bridge==0.5.0a6"` 与 `ansysem-agent --pretty setup ...`（纯无头计算节点可加 `--skip-context-addin`）。
-2. **在本地主控电脑上**：安装 `eda-bridge-runtime==0.5.0a6`，一条命令完成 SSH Worker Kernel 分发与注册：
+1. **在远程 Linux AEDT 服务器上**：执行 `pipx install "ansysem-agent-bridge==0.6.0a1"` 与 `ansysem-agent --pretty setup ...`（纯无头计算节点可加 `--skip-context-addin`）。
+2. **在本地主控电脑上**：安装 `eda-bridge-runtime==0.6.0a1`，一条命令完成 SSH Worker Kernel 分发与注册：
 
 ```console
-python -m pip install "eda-bridge-runtime==0.5.0a6"
+python -m pip install "eda-bridge-runtime==0.6.0a1"
 eda-runtime connect --ssh user@aedt-server
 # 可选：启动本机 /ui 控制台、Streamable HTTP /mcp 及按需 SSH 剪贴板镜像
 eda-runtime serve --mirror-remote-clipboard
@@ -199,13 +199,13 @@ ansysem-agent --profile <profile> context-addin install --version <version> --po
 
 <details>
 <summary><strong>2. 没有 <code>.aedb</code> 的独立 3D HFSS <code>.aedt</code> 工程也支持 <code>copy_solve</code> 吗？</strong></summary>
-<p>支持。在 <code>v0.5.0a6</code> 中，独立 3D HFSS <code>.aedt</code>（<code>ansys.pyaedt.hfss</code>）、通用 AEDT（<code>ansys.pyaedt.desktop</code>）、HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code>（<code>ansys.pyaedt.hfss3dlayout</code>）与离线 <code>.aedb</code>（<code>ansys.pyedb</code>）均为一等公民。</p>
+<p>支持。在 <code>v0.6.0a1</code> 中，独立 3D HFSS <code>.aedt</code>（<code>ansys.pyaedt.hfss</code>）、通用 AEDT（<code>ansys.pyaedt.desktop</code>）、HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code>（<code>ansys.pyaedt.hfss3dlayout</code>）与离线 <code>.aedb</code>（<code>ansys.pyedb</code>）均为一等公民。</p>
 </details>
 
 <details>
 <summary><strong>3. 如何从 <code>v0.4.0a1</code> 干净升级？</strong></summary>
-<p>升级至 <code>ansysem-agent-bridge==0.5.0a6</code>（建议带 <code>--include-deps</code>）并重新执行 <code>ansysem-agent context-addin install --personal-lib &lt;路径&gt;</code>，安装器会自动剪除旧版弹窗后台与多余的 Automation 按钮。</p>
+<p>升级至 <code>ansysem-agent-bridge==0.6.0a1</code>（建议带 <code>--include-deps</code>）并重新执行 <code>ansysem-agent context-addin install --personal-lib &lt;路径&gt;</code>，安装器会自动剪除旧版弹窗后台与多余的 Automation 按钮。</p>
 </details>
 
 - **文档**：[AEDT 上下文指南（`Copy for AI`）](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [更新日志](CHANGELOG.md)
-- **生态仓库**：[EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) · [ADS Agent Bridge](https://github.com/cottman99/ads-agent-bridge)
+- **生态仓库**：[EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) · [Virtuoso Agent Bridge](https://github.com/cottman99/virtuoso-agent-bridge) · [ADS Agent Bridge](https://github.com/cottman99/ads-agent-bridge)
