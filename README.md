@@ -20,7 +20,9 @@
   <img src="docs/assets/readme/v05-dsh-inline-chips.png" alt="DeepSeek Harness composer mixing local Keysight ADS and remote SSH HFSS as native inline chips" width="820">
 </p>
 
-**AnsysEM Agent Bridge (`v0.5.0a6`)** is an open-source **MCP-ready Python automation bridge for Ansys Electronics Desktop (AEDT)**—delivering first-class support for **standalone 3D HFSS (`.aedt`)**, **HFSS 3D Layout (`.aedt` + `.aedb`)**, **PyAEDT**, and **PyEDB** on **Windows and Linux** AEDT hosts. Paired with [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) (`>=0.5.0a5,<0.6`, Protocol v2), it binds **Codex Desktop App & VS Code**, **DeepSeek Harness**, **Claude Desktop**, **Claude Code**, **Gemini CLI**, **OpenCode**, **VS Code Chat**, **ZCode**, **WorkBuddy**, **Antigravity**, and **Cursor** on **Windows, macOS, or Linux** controllers strictly to the exact captured `(pid, port)` AEDT session with direct live edits, zero-copy background solves, and opt-in bounded isolated copies.
+**AnsysEM Agent Bridge (`v0.5.0a6`)** is an open-source **MCP-ready Python automation bridge for Ansys Electronics Desktop (AEDT)**—delivering first-class support for **standalone 3D HFSS (`.aedt`)**, **HFSS 3D Layout (`.aedt` + `.aedb`)**, **PyAEDT**, and **PyEDB** on **Windows and Linux** AEDT hosts.
+
+Paired with [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) (`>=0.5.0a5,<0.6`, Protocol v2), it binds **11 verified AI clients** (including **Codex Desktop & VS Code**, **DeepSeek Harness**, **Claude Desktop / Code**, **Gemini CLI**, **OpenCode**, and **VS Code Chat**) on **Windows, macOS, or Linux** controllers strictly to the exact captured `(pid, port)` AEDT session with direct live edits, zero-copy background solves, and opt-in bounded isolated copies.
 
 ---
 
@@ -35,13 +37,32 @@ flowchart LR
 
 - **Instant IronPython-first `Copy for AI` (~15–50 ms)**: Zero `ansys.aedt.core` cold import and zero `.aedb` hashing on click (stat-only `mtime`/`size` revision), zero modal dialogs, and direct `branch_items` JSON on Project Manager tree `/Item` right-clicks.
 - **One Automation button + guarded right-click menu**: Additive HFSS & HFSS 3D Layout `RightClickMenu.xml` cloning with AEDT's **100-entry custom-menu safety guard** and automatic **stale-artifact pruning** on upgrade.
-- **Portable across every AI client (zero-daemon dual clipboard)**: Copies `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)` alongside a fallback-preserving companion HTML span on Windows (`CF_HTML`, opt-out via `EDA_COPY_HTML=0`, configurable via `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at`). In **Codex Desktop App & Codex VS Code**, local AEDT `Ctrl+V`, `/ui` `COPY`, `--mirror-remote-clipboard`, and **`@` → `EDA Bridge Runtime`** all insert native clickable `resourceMention` cards (over remote desktop `mstsc`/RDP/VNC, plain `Ctrl+V` still works cleanly via `eda.context`, or use **`@` → `EDA Bridge Runtime`** for a card). In **DeepSeek Harness**, BOTH **`@`** AND **`Ctrl+V` paste** always collapse into blue inline chips everywhere. **Claude Desktop**, **Claude Code CLI**, **Gemini CLI**, **OpenCode CLI**, **VS Code Chat**, **ZCode**, and **WorkBuddy** discover live **MCP Resources** or resolve pasted links cleanly via `eda.context`.
+- **Works cleanly across all 11 AI clients (zero-daemon dual clipboard)**: Copies `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)` alongside a fallback-preserving companion `CF_HTML` span on Windows (opt-out via `EDA_COPY_HTML=0`, configurable via `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at`). **Codex Desktop & VS Code** turn local AEDT/`/ui` `Ctrl+V` and **`@` → `EDA Bridge Runtime`** into clickable native cards; **DeepSeek Harness** turns both **`@`** and **`Ctrl+V` paste** into blue inline chips everywhere; **Claude / Gemini / OpenCode / VS Code Chat** discover live **MCP Resources** automatically.
 
 ---
 
-## Visual Showcase (`v0.5.0a6`)
+## Visual Showcase
 
-### Codex vs DeepSeek Harness (`@` Pickers & Paste) & `/ui` Console
+### 1. Real Native AEDT 2026 R1 Outputs (28 GHz 3D HFSS Patch Antenna)
+
+| Standalone 3D HFSS Model (`PatchAnt_28GHz.aedt`) | Native HFSS S11 Return-Loss Report (`-19.3 dB @ 28.88 GHz`) |
+| :---: | :---: |
+| ![Native Ansys 2026 R1 3D HFSS isometric view of a 28 GHz inset-fed patch antenna on Rogers RT/duroid 5880](docs/assets/readme/ansys-native-3d-hfss.png) | ![Native Ansys 2026 R1 HFSS return loss plot showing -19.3 dB resonance near 28.9 GHz](docs/assets/readme/ansys-native-s-parameters.png) |
+
+> **Example engineering turn:**
+> ```text
+> You:   Sweep [HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10) over 24–32 GHz
+>        (in-place or on an isolated copy), export S11 Touchstone + JSON, and verify passivity.
+> Agent: Resolves eda://c/9b4e10 → inspects setups, ports & variables read-only (eda.inspect) →
+>        runs detached solve (mode="background", or opt-in mode="copy_solve") →
+>        streams live .prof / profile.txt progress → promotes sparams.json & .sNp.
+> ```
+
+### 2. Native Cards, `@` Pickers & `/ui` Console
+
+<p align="center">
+  <img src="docs/assets/readme/v05-codex-paste-cards.png" alt="Codex Desktop composer turning pasted Copy for AI links into native clickable resourceMention cards with zero client plugin" width="800">
+</p>
 
 | Codex Desktop App — Two-Step `@` (`@` → `EDA Bridge Runtime`) | DeepSeek Harness (`DSH`) — One-Step `@` + Paste-to-Chip |
 | :---: | :---: |
@@ -50,7 +71,7 @@ flowchart LR
 
 > **2-line daily rule (Windows, macOS & Linux controllers):**
 > - **DeepSeek Harness (`DSH`)**: `Ctrl+V` or `@` works identically everywhere (local or over `mstsc`/VNC) and always renders blue inline chips.
-> - **Codex Desktop / Codex VS Code**: local AEDT or `/ui` `Ctrl+V` turns straight into a clickable card; over remote desktop (`mstsc`/VNC), plain `Ctrl+V` still resolves cleanly via `eda.context`, or type **`@` → `EDA Bridge Runtime`** (newest capture is always on top) for a card. Full 5-scenario card table, link decoding & 11-client matrix: [EDA Bridge Runtime README](https://github.com/cottman99/eda-bridge-runtime#visual-showcase--how-to-read-cards-links--ui-v050a6).
+> - **Codex Desktop / Codex VS Code**: local AEDT or `/ui` `Ctrl+V` turns straight into a clickable card; over remote desktop (`mstsc`/VNC), plain `Ctrl+V` still resolves cleanly via `eda.context`, or type **`@` → `EDA Bridge Runtime`** (newest capture is always on top) for a card. Full 5-scenario card table, link decoding & 11-client matrix: [EDA Bridge Runtime README](https://github.com/cottman99/eda-bridge-runtime#visual-showcase--how-to-read-cards-links--ui).
 
 <p align="center">
   <img src="docs/assets/readme/v05-runtime-console.png" alt="EDA Bridge Runtime /ui management web console showing Connections, Active Jobs and Patches, and Recent Copies" width="760">
@@ -58,24 +79,9 @@ flowchart LR
 
 > **Reading links & `/ui` at a glance:** `[HFSS 3D@lab-gpu · PatchAnt · Port1](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F9b4e10)` encodes `<Tool>@<Host> · <Design> · <Selection>` + canonical `eda://c/<id>` (`eda://live/<conn>` binds the active AEDT session directly without clicking `Copy for AI`). In `eda-runtime serve` → `/ui` (or the green **`● EDA`** button in DSH), manage **`CONNECTIONS`** (`COPY LIVE` / `TEST`), track live EM progress in **`ACTIVE JOBS & PATCHES`** (`CANCEL` / `ROLLBACK`), and copy remote **`RECENT COPIES`**.
 
-### Real Native AEDT Outputs
-
-| Model Built & Freshly Reopened in AEDT | Native S-Parameter Report Left in Project |
-| :---: | :---: |
-| ![Native AEDT layout window showing project tree, TOP SUB GND stackup, trace and edge ports](docs/assets/readme/ansys-native-layout-stackup.png) | ![Native AEDT S-parameter report from the solved public two-port acceptance](docs/assets/readme/ansys-native-s-parameters.png) |
-
-> **Example engineering turn:**
-> ```text
-> You:   Sweep [HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10) over 26–30 GHz
->        (in-place or on an isolated copy), export S11 Touchstone + JSON, and verify passivity.
-> Agent: Resolves eda://c/9b4e10 → inspects setups, ports & variables read-only (eda.inspect) →
->        runs detached solve (mode="background", or opt-in mode="copy_solve") →
->        streams live .prof / profile.txt progress → promotes sparams.json & .sNp.
-> ```
-
 ---
 
-## 3-Minute Quick Start (`v0.5.0a6`)
+## 3-Minute Quick Start
 
 ### Option A — Single Workstation (AI Client + AEDT on One Machine)
 
@@ -90,9 +96,15 @@ ansysem-agent --pretty setup \
   --personal-lib /path/to/your/AEDT/PersonalLib \
   --docs-root /path/to/private/local/docs
 
-# 3. Auto-discover and register with EDA Bridge Runtime
+# 3. Auto-discover, register with EDA Bridge Runtime, and probe Protocol v2
 eda-runtime connect --local
-ansysem-agent --pretty doctor
+eda-runtime doctor --probe
+```
+
+Expected green check from `eda-runtime doctor --probe`:
+
+```text
+[OK] hfss-local    local · ansysem_agent_bridge 0.5.0a6 · eda-bridge.protocol/v2 (13 ops)
 ```
 
 ### Option B — Laptop AI Client (Windows / macOS / Linux) + Remote Linux AEDT Server (SSH)

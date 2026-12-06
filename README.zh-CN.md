@@ -20,7 +20,9 @@
   <img src="docs/assets/readme/v05-dsh-inline-chips.png" alt="DeepSeek Harness 对话框中混用本地 Keysight ADS 与远程 SSH HFSS 原生行内胶囊" width="820">
 </p>
 
-**AnsysEM Agent Bridge（`v0.5.0a6`）** 是面向 **Ansys Electronics Desktop（AEDT）** 的开源 **MCP Python 自动化桥接器**，在 **Windows 与 Linux** 宿主机上全面支持**独立 3D HFSS（`.aedt`）**、**HFSS 3D Layout（`.aedt` + `.aedb`）**、**PyAEDT** 与 **PyEDB**。搭配 [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime)（`>=0.5.0a5,<0.6`，Protocol v2），将运行在 **Windows、macOS 或 Linux** 主控端上的 **Codex Desktop App & VS Code**、**DeepSeek Harness**、**Claude Desktop**、**Claude Code**、**Gemini CLI**、**OpenCode**、**VS Code Chat**、**ZCode**、**WorkBuddy**、**Antigravity** 与 **Cursor** 严格绑定到捕获的 `(pid, port)` 精确 AEDT 实例，支持直连原工程实时修改、零复制原位后台仿真与按需有界隔离副本。
+**AnsysEM Agent Bridge（`v0.5.0a6`）** 是面向 **Ansys Electronics Desktop（AEDT）** 的开源 **MCP Python 自动化桥接器**，在 **Windows 与 Linux** 宿主机上全面支持**独立 3D HFSS（`.aedt`）**、**HFSS 3D Layout（`.aedt` + `.aedb`）**、**PyAEDT** 与 **PyEDB**。
+
+搭配 [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime)（`>=0.5.0a5,<0.6`，Protocol v2），将运行在 **Windows、macOS 或 Linux** 主控端上的 **11 款实机核验 AI 客户端**（涵盖 **Codex Desktop & VS Code**、**DeepSeek Harness**、**Claude Desktop / Code**、**Gemini CLI**、**OpenCode**、**VS Code Chat** 等）严格绑定到捕获的 `(pid, port)` 精确 AEDT 实例，支持直连原工程实时修改、零复制原位后台仿真与按需有界隔离副本。
 
 ---
 
@@ -35,13 +37,32 @@ flowchart LR
 
 - **IronPython 优先极速 `Copy for AI`（约 15–50 ms）**：点击时零 `ansys.aedt.core` 冷导入、零 `.aedb` 全量哈希（仅 stat `mtime`/`size` 修订校验）、零模态弹窗；右键 Project Manager 树 `/Item` 节点时直接捕获 `branch_items` 子项列表 JSON。
 - **单一 Automation 按钮 + 受保护右键菜单**：增量克隆 HFSS / HFSS 3D Layout `RightClickMenu.xml`，内置 AEDT **100 条自定义菜单上限守卫**，升级时自动剪除旧弹窗后台与多余旧按钮。
-- **全客户端丝滑兼容（零后台双格式剪贴板）**：默认复制 `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)` 并在 Windows 上同步写入安全回退伴随 `CF_HTML`（可用 `EDA_COPY_HTML=0` 关闭，支持 `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at`）。在 **Codex Desktop App & Codex VS Code** 中，本机 AEDT `Ctrl+V`、`/ui` 点 `COPY`、`--mirror-remote-clipboard` 与 **`@` → `EDA Bridge Runtime`** 均零插件直出原生可点击卡片（经远程桌面 `mstsc`/RDP/VNC 直接复制时粘贴为纯文本链接，AI 一样正常解析，或打 `@` 选第一条得卡片）；在 **DeepSeek Harness** 中，无论本机还是远程桌面，**`@`** 与 **`Ctrl+V` 粘贴**均秒变蓝色行内胶囊；**Claude Desktop**、**Claude Code CLI**、**Gemini CLI**、**OpenCode CLI**、**VS Code Chat**、**ZCode** 与 **WorkBuddy** 通过标准 **MCP Resources** 或 `eda.context` 无缝解析。
+- **全客户端丝滑兼容（零后台双格式剪贴板）**：默认复制 `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)` 并在 Windows 上同步写入安全回退伴随 `CF_HTML`（可用 `EDA_COPY_HTML=0` 关闭，支持 `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at`）。**Codex Desktop & VS Code** 将本机 AEDT/`/ui` `Ctrl+V` 与 **`@` → `EDA Bridge Runtime`** 直接转为可点击原生卡片；**DeepSeek Harness** 将 **`@`** 与 **`Ctrl+V` 粘贴**全场景秒变蓝色胶囊；**Claude / Gemini / OpenCode / VS Code Chat** 自动发现实时 **MCP Resources**。
 
 ---
 
-## 实景效果 Showcase（`v0.5.0a6`）
+## 实景效果 Showcase
 
-### Codex 与 DeepSeek Harness（`@` 与粘贴对照）及 `/ui` 管理网页
+### 1. 原生 AEDT 2026 R1 实拍成果（28 GHz 3D HFSS 微带贴片天线）
+
+| 独立 3D HFSS 模型（`PatchAnt_28GHz.aedt`） | 原生 HFSS S11 回波损耗报告（`-19.3 dB @ 28.88 GHz`） |
+| :---: | :---: |
+| ![Ansys 2026 R1 原生 3D HFSS 28 GHz 嵌入式微带贴片天线三维模型](docs/assets/readme/ansys-native-3d-hfss.png) | ![Ansys 2026 R1 原生 HFSS S11 报告曲线展示 28.9 GHz 处 -19.3 dB 谐振点](docs/assets/readme/ansys-native-s-parameters.png) |
+
+> **典型工程对话：**
+> ```text
+> 你：   对 [HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10) 扫频 24–32 GHz
+>        （原位运行或按需隔离副本），导出 S11 Touchstone 与 JSON 并验证无源性。
+> Agent：解析 eda://c/9b4e10 → 只读检查 Setup/端口/变量 (eda.inspect) →
+>        后台求解 (mode="background"，或按需 mode="copy_solve") →
+>        实时回传 .prof / profile.txt 进度 → 原子晋升 sparams.json 与 .sNp。
+> ```
+
+### 2. 原生粘贴卡片、`@` 选择器与 `/ui` 管理网页
+
+<p align="center">
+  <img src="docs/assets/readme/v05-codex-paste-cards.png" alt="Codex Desktop 输入框内 Ctrl+V 粘贴 Copy for AI 链接零插件直出可点击红色 resourceMention 卡片" width="800">
+</p>
 
 | Codex Desktop App — 两步 `@`（`@` → `EDA Bridge Runtime`） | DeepSeek Harness（`DSH`）— 一步 `@` + 粘贴即变胶囊 |
 | :---: | :---: |
@@ -50,7 +71,7 @@ flowchart LR
 
 > **日常使用记住这 2 句（Windows / macOS / Linux 主控全适用）：**
 > - **在 DeepSeek Harness（`DSH`）里**：无论本机还是远程桌面，随便 **`Ctrl+V`** 或 **`@`**，全部自动变蓝色胶囊。
-> - **在 Codex Desktop / Codex VS Code 里**：本机 AEDT 或 `/ui` 复制直接 **`Ctrl+V`** 变卡片；连远程桌面（`mstsc`/VNC）时直接 **`Ctrl+V`** 也能正常解析，想要卡片就打 **`@` → `EDA Bridge Runtime`** 选第一条。完整 5 场景速查表、链接解剖与 11 客户端实测矩阵见 [EDA Bridge Runtime 中文文档](https://github.com/cottman99/eda-bridge-runtime/blob/main/README.zh-CN.md#实景效果与卡片--链接--ui-解读指南v050a6)。
+> - **在 Codex Desktop / Codex VS Code 里**：本机 AEDT 或 `/ui` 复制直接 **`Ctrl+V`** 变卡片；连远程桌面（`mstsc`/VNC）时直接 **`Ctrl+V`** 也能正常解析，想要卡片就打 **`@` → `EDA Bridge Runtime`** 选第一条。完整 5 场景速查表、链接解剖与 11 客户端实测矩阵见 [EDA Bridge Runtime 中文文档](https://github.com/cottman99/eda-bridge-runtime/blob/main/README.zh-CN.md#实景效果与卡片--链接--ui-解读指南)。
 
 <p align="center">
   <img src="docs/assets/readme/v05-runtime-console.png" alt="EDA Bridge Runtime /ui 管理网页展示 Connections 连接管理、Active Jobs & Patches 活跃任务与 Recent Copies 最近复制" width="760">
@@ -58,24 +79,9 @@ flowchart LR
 
 > **链接与 `/ui` 速读：** `[HFSS 3D@lab-gpu · PatchAnt · Port1](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F9b4e10)` 表示 `<工具>@<主机> · <设计> · <选区>` 与规范快照 `eda://c/<id>`（`eda://live/<conn>` 则无需先点 `Copy for AI`，直接绑定当前在线 AEDT 会话）。运行 `eda-runtime serve` 打开 `/ui`（或点 DSH 绿色 **`● EDA`** 按钮）即可管理 **`CONNECTIONS`**（`COPY LIVE` / `TEST`）、实时跟踪 **`ACTIVE JOBS & PATCHES`** 求解进度（`CANCEL` / `ROLLBACK`）并一键复制远端 **`RECENT COPIES`**。
 
-### 原生 AEDT 实拍成果
-
-| 构建并重新打开的原生 AEDT 叠层模型窗口 | 留在工程内的原生 S 参数报告 |
-| :---: | :---: |
-| ![原生 AEDT 窗口展示工程树、TOP SUB GND 叠层、走线与端口](docs/assets/readme/ansys-native-layout-stackup.png) | ![公开验收求解生成的原生 AEDT S 参数报告](docs/assets/readme/ansys-native-s-parameters.png) |
-
-> **典型工程对话：**
-> ```text
-> 你：   对 [HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10) 扫频 26–30 GHz
->        （原位运行或按需隔离副本），导出 S11 Touchstone 与 JSON 并验证无源性。
-> Agent：解析 eda://c/9b4e10 → 只读检查 Setup/端口/变量 (eda.inspect) →
->        后台求解 (mode="background"，或按需 mode="copy_solve") →
->        实时回传 .prof / profile.txt 进度 → 原子晋升 sparams.json 与 .sNp。
-> ```
-
 ---
 
-## 3 分钟快速上手（`v0.5.0a6`）
+## 3 分钟快速上手
 
 ### 场景 A — 本机单机模式（AI 客户端与 AEDT 在同一台电脑）
 
@@ -90,9 +96,15 @@ ansysem-agent --pretty setup \
   --personal-lib /path/to/your/AEDT/PersonalLib \
   --docs-root /path/to/private/local/docs
 
-# 3. 自动发现并注册到 EDA Bridge Runtime
+# 3. 自动发现、注册到 EDA Bridge Runtime 并探测 Protocol v2
 eda-runtime connect --local
-ansysem-agent --pretty doctor
+eda-runtime doctor --probe
+```
+
+正常就绪时 `eda-runtime doctor --probe` 输出如下：
+
+```text
+[OK] hfss-local    local · ansysem_agent_bridge 0.5.0a6 · eda-bridge.protocol/v2 (13 ops)
 ```
 
 ### 场景 B — 本地主控端（Windows / macOS / Linux）+ 远程 Linux AEDT 服务器（SSH）
