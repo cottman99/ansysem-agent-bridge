@@ -13,9 +13,9 @@ Use the 5 unified MCP tools exposed by `eda-bridge-runtime` directly (do not she
 2. `eda.docs`: query version-matched docs (`action="query"`), inspect installed PyAEDT/PyEDB source signatures (`action="symbol"`), read a doc excerpt (`action="get"`), or check readiness (`action="status"`).
 3. `eda.inspect`: run read-only official Python (`def run(api, ctx): ...` or `result = {...}`) against the exact live AEDT session pinned by the context ref.
 4. `eda.run`:
-   - `mode="live"` (default; alias `"live_patch"`): direct synchronous live AEDT edit against the active project with optional `validate_code` and `branch_name` (duplicates design in-project for atomic rollback; direct edits roll back via single-step `odesign.Undo()`, never auto-saves).
-   - `mode="background"`: detached zero-copy in-place solve directly against the active `.aedt` / `.aedb` with artifacts isolated under `<agent_home>/runs/<patch_id>/artifacts`. Returns `job_id` and `patch_id` immediately.
-   - `mode="copy_solve"`: explicit opt-in detached solve on a bounded isolated copy under `<agent_home>/isolated_runs/<patch_id>/` (auto-pruned max 3 copies unless explicit `stage_dir` is supplied; skips double AEDT launch when `validate_code` is omitted).
+   - `mode="live"` (default; alias `"live_patch"`): direct synchronous live AEDT edit against the active project with native `odesign.Undo()` and no implicit save from the bridge. Only pass `branch_name` when explicitly asked by the user.
+   - `mode="background"`: detached zero-copy in-place solve directly against the active `.aedt` / `.aedb` with exported artifacts under `<agent_home>/runs/<patch_id>/artifacts` (note: native AEDT `Analyze` saves the project and updates `.aedtresults` on disk). Returns `job_id` and `patch_id` immediately.
+   - `mode="copy_solve"`: explicit opt-in detached solve on a bounded isolated copy under `<agent_home>/isolated_runs/<patch_id>/` (auto-pruned max 3 copies unless explicit `stage_dir` is supplied; skips double AEDT launch when `validate_code` is omitted). Never auto-guess project/design branching—backup/isolation choices (including `$project_vars` and solved `.aedtresults`) belong to the user.
 5. `eda.job`: check progress (`action="status"`), wait (`action="wait"`), cancel (`action="cancel"`), or roll back a live patch (`action="rollback"`).
 
 ## Copy for AI Context Workflow
