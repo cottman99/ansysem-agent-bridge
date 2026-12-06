@@ -1588,8 +1588,8 @@ finally:
             None
             if branch_name
             else (
-                "AEDT rollback invokes odesign.Undo() once (exact for single-step variable edits; "
-                "for multi-step geometry edits pass branch_name for atomic rollback)."
+                "AEDT rollback invokes odesign.Undo() once (pure edits are not auto-saved; "
+                "use a user backup or explicit branch_name to protect solved results)."
             )
         )
         coords = self._extract_session_coords(target, request.payload)

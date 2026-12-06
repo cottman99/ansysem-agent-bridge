@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Right-click <em>Copy for AI</em> in Ansys AEDT (~15–50 ms, zero popups), paste one short <code>eda://c/…</code> link, and inspect, live-patch with undo, or run standalone 3D HFSS &amp; HFSS 3D Layout solves on a protected copy.</strong>
+  <strong>Right-click <em>Copy for AI</em> in Ansys AEDT (~15–50 ms, zero popups), paste one short <code>eda://c/…</code> link, and inspect, live-patch with Undo, or run standalone 3D HFSS &amp; HFSS 3D Layout solves directly in-place or on an opt-in isolated copy.</strong>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
   <img src="docs/assets/readme/v05-dsh-inline-chips.png" alt="DeepSeek Harness composer mixing local Keysight ADS and remote SSH HFSS as native inline chips" width="820">
 </p>
 
-**AnsysEM Agent Bridge (`v0.5.0a5`)** is an open-source **MCP-ready Python automation bridge for Ansys Electronics Desktop (AEDT)**—delivering first-class support for **standalone 3D HFSS (`.aedt`)**, **HFSS 3D Layout (`.aedt` + `.aedb`)**, **PyAEDT**, and **PyEDB** on **Windows and Linux** AEDT hosts. Paired with [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) (`>=0.5.0a5,<0.6`, Protocol v2), it binds **Codex Desktop App & VS Code**, **DeepSeek Harness**, **Claude Desktop**, **Claude Code**, **Gemini CLI**, **OpenCode**, **VS Code Chat**, **ZCode**, **WorkBuddy**, **Antigravity**, and **Cursor** on **Windows, macOS, or Linux** controllers strictly to the exact captured `(pid, port)` AEDT session with direct live edits, zero-copy background solves, and opt-in bounded isolated copies.
+**AnsysEM Agent Bridge (`v0.5.0a6`)** is an open-source **MCP-ready Python automation bridge for Ansys Electronics Desktop (AEDT)**—delivering first-class support for **standalone 3D HFSS (`.aedt`)**, **HFSS 3D Layout (`.aedt` + `.aedb`)**, **PyAEDT**, and **PyEDB** on **Windows and Linux** AEDT hosts. Paired with [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) (`>=0.5.0a5,<0.6`, Protocol v2), it binds **Codex Desktop App & VS Code**, **DeepSeek Harness**, **Claude Desktop**, **Claude Code**, **Gemini CLI**, **OpenCode**, **VS Code Chat**, **ZCode**, **WorkBuddy**, **Antigravity**, and **Cursor** on **Windows, macOS, or Linux** controllers strictly to the exact captured `(pid, port)` AEDT session with direct live edits, zero-copy background solves, and opt-in bounded isolated copies.
 
 ---
 
@@ -39,7 +39,7 @@ flowchart LR
 
 ---
 
-## Visual Showcase (`v0.5.0a5`)
+## Visual Showcase (`v0.5.0a6`)
 
 ### Codex vs DeepSeek Harness (`@` Pickers & Paste) & `/ui` Console
 
@@ -48,25 +48,15 @@ flowchart LR
 | ![Codex Desktop App two-step @ picker showing red EDA Bridge Runtime scope chip with recent HFSS/ADS captures and live sessions](docs/assets/readme/v05-codex-at-picker.png) | ![DeepSeek Harness @ picker listing recent remote SSH HFSS and local ADS captures with live sessions and green EDA console button](docs/assets/readme/v05-dsh-at-picker.png) |
 | *Local AEDT / `/ui` `Ctrl+V` and `@` → `EDA Bridge Runtime` both insert clickable native cards.* | *Type `@` directly for the top `EDA` section, or `Ctrl+V` paste anywhere (local or RDP/VNC) to auto-collapse into blue inline chips.* |
 
-#### When Does Codex Show a Clickable Card? (At a Glance)
-
-| Where You Copy / How You Pick | Appearance in Codex | Works for AI? |
-| :--- | :--- | :---: |
-| **Local** HFSS / AEDT `Copy for AI` → `Ctrl+V` | ✅ **Clickable native card** | ✅ Yes |
-| **`/ui` web console** `COPY` / `COPY LIVE` → `Ctrl+V` *(Windows / macOS / Linux)* | ✅ **Clickable native card** | ✅ Yes |
-| **Remote SSH host** + local `eda-runtime serve --mirror-remote-clipboard` → `Ctrl+V` | ✅ **Clickable native card** | ✅ Yes |
-| **Type `@` → `EDA Bridge Runtime` → pick the top item** *(Windows / macOS / Linux)* | ✅ **Clickable native card** | ✅ Yes |
-| **Remote desktop (`mstsc` / RDP / VNC)** plain copy → `Ctrl+V` | ⚠️ **Plain Markdown link** *(remote desktop strips hidden HTML format)* | ✅ **Yes** (`eda.context` resolves it identically) |
-
 > **2-line daily rule (Windows, macOS & Linux controllers):**
 > - **DeepSeek Harness (`DSH`)**: `Ctrl+V` or `@` works identically everywhere (local or over `mstsc`/VNC) and always renders blue inline chips.
-> - **Codex Desktop / Codex VS Code**: local AEDT or `/ui` `Ctrl+V` turns straight into a clickable card; over remote desktop (`mstsc`/VNC), plain `Ctrl+V` still works cleanly, or type **`@` → `EDA Bridge Runtime`** (newest capture is always on top) for a card—zero background clipboard hooks required.
+> - **Codex Desktop / Codex VS Code**: local AEDT or `/ui` `Ctrl+V` turns straight into a clickable card; over remote desktop (`mstsc`/VNC), plain `Ctrl+V` still resolves cleanly via `eda.context`, or type **`@` → `EDA Bridge Runtime`** (newest capture is always on top) for a card. Full 5-scenario card table, link decoding & 11-client matrix: [EDA Bridge Runtime README](https://github.com/cottman99/eda-bridge-runtime#visual-showcase--how-to-read-cards-links--ui-v050a6).
 
 <p align="center">
   <img src="docs/assets/readme/v05-runtime-console.png" alt="EDA Bridge Runtime /ui management web console showing Connections, Active Jobs and Patches, and Recent Copies" width="760">
 </p>
 
-> **Reading links & `/ui` at a glance:** `[HFSS 3D@lab-gpu · PatchAnt · Port1](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F9b4e10)` encodes `<Tool>@<Host> · <Design> · <Selection>` + canonical `eda://c/<id>` (`eda://live/<conn>` binds the active AEDT session directly without clicking `Copy for AI`). In `eda-runtime serve` → `/ui` (or the green **`● EDA`** button in DSH), manage **`CONNECTIONS`** (`COPY LIVE` / `TEST`), track live EM progress in **`ACTIVE JOBS & PATCHES`** (`CANCEL` / `ROLLBACK`), and copy remote **`RECENT COPIES`**. Full client matrix & decoding guide: [EDA Bridge Runtime README](https://github.com/cottman99/eda-bridge-runtime#visual-showcase--how-to-read-cards-links--ui-v050a5).
+> **Reading links & `/ui` at a glance:** `[HFSS 3D@lab-gpu · PatchAnt · Port1](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F9b4e10)` encodes `<Tool>@<Host> · <Design> · <Selection>` + canonical `eda://c/<id>` (`eda://live/<conn>` binds the active AEDT session directly without clicking `Copy for AI`). In `eda-runtime serve` → `/ui` (or the green **`● EDA`** button in DSH), manage **`CONNECTIONS`** (`COPY LIVE` / `TEST`), track live EM progress in **`ACTIVE JOBS & PATCHES`** (`CANCEL` / `ROLLBACK`), and copy remote **`RECENT COPIES`**.
 
 ### Real Native AEDT Outputs
 
@@ -76,22 +66,22 @@ flowchart LR
 
 > **Example engineering turn:**
 > ```text
-> You:   Clone [HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10) to a protected copy,
->        sweep 26–30 GHz, export S11 Touchstone + JSON, and verify passivity.
+> You:   Sweep [HFSS@lab-gpu · PatchAnt · Port1](eda://c/9b4e10) over 26–30 GHz
+>        (in-place or on an isolated copy), export S11 Touchstone + JSON, and verify passivity.
 > Agent: Resolves eda://c/9b4e10 → inspects setups, ports & variables read-only (eda.inspect) →
->        clones standalone .aedt (or .aedt + .aedb bundle) via eda.copy_solve →
+>        runs detached solve (mode="background", or opt-in mode="copy_solve") →
 >        streams live .prof / profile.txt progress → promotes sparams.json & .sNp.
 > ```
 
 ---
 
-## 3-Minute Quick Start (`v0.5.0a5`)
+## 3-Minute Quick Start (`v0.5.0a6`)
 
 ### Option A — Single Workstation (AI Client + AEDT on One Machine)
 
 ```console
-# 1. Install ansysem-agent-bridge + eda-runtime CLI together (aligned on 0.5.0a5)
-pipx install --include-deps "ansysem-agent-bridge==0.5.0a5"
+# 1. Install ansysem-agent-bridge + eda-runtime CLI together (Protocol v2)
+pipx install --include-deps "ansysem-agent-bridge==0.5.0a6"
 
 # 2. Pin your exact AEDT installation (never silently picks an unintended version)
 ansysem-agent --pretty setup \
@@ -107,11 +97,11 @@ ansysem-agent --pretty doctor
 
 ### Option B — Laptop AI Client (Windows / macOS / Linux) + Remote Linux AEDT Server (SSH)
 
-1. **On the remote Linux AEDT server**: install `pipx install "ansysem-agent-bridge==0.5.0a5"` and run `ansysem-agent --pretty setup ...` (pass `--skip-context-addin` on headless compute nodes).
-2. **On your laptop**: install `eda-bridge-runtime==0.5.0a5` and provision the SSH Worker Kernel in one command:
+1. **On the remote Linux AEDT server**: install `pipx install "ansysem-agent-bridge==0.5.0a6"` and run `ansysem-agent --pretty setup ...` (pass `--skip-context-addin` on headless compute nodes).
+2. **On your laptop**: install `eda-bridge-runtime==0.5.0a6` and provision the SSH Worker Kernel in one command:
 
 ```console
-python -m pip install "eda-bridge-runtime==0.5.0a5"
+python -m pip install "eda-bridge-runtime==0.5.0a6"
 eda-runtime connect --ssh user@aedt-server
 # Optional: local /ui console, Streamable HTTP /mcp, and opt-in SSH clipboard mirroring
 eda-runtime serve --mirror-remote-clipboard
@@ -192,17 +182,17 @@ All AI actions run over **Protocol v2** (`eda-bridge.protocol/v2`, 13 canonical 
 
 <details>
 <summary><strong>1. Can AI edits or HFSS solves corrupt my original <code>.aedt</code> / <code>.aedb</code> project?</strong></summary>
-<p>No by default. Solves run on a fresh isolated copy via <code>eda.run(mode="copy_solve")</code>, and live GUI edits via <code>live_patch</code> support instant <code>aedt_undo</code> or atomic <code>branch_name</code> rollback with zero implicit disk save.</p>
+<p>Pure live edits (<code>eda.run(mode="live")</code> / <code>live_patch</code>) do not auto-save and support native <code>aedt_undo</code>. Default background solves (<code>mode="background"</code>) run in-place without cloning multi-GB projects and follow native AEDT behavior (<code>Analyze</code> saves the <code>.aedt</code> project and updates/invalidates <code>.aedtresults</code> on disk). Because AEDT projects may share project <code>$variables</code>, dynamic links, or expensive multi-hour field solutions, the bridge never auto-guesses branching—when protecting solved results, duplicate/switch in AEDT and click <code>Copy for AI</code>, or explicitly request <code>branch_name</code> / <code>mode="copy_solve"</code>.</p>
 </details>
 
 <details>
 <summary><strong>2. Does <code>copy_solve</code> work for standalone 3D HFSS <code>.aedt</code> projects without <code>.aedb</code>?</strong></summary>
-<p>Yes. In <code>v0.5.0a5</code>, standalone 3D HFSS <code>.aedt</code> (<code>ansys.pyaedt.hfss</code>), generic AEDT (<code>ansys.pyaedt.desktop</code>), HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code> (<code>ansys.pyaedt.hfss3dlayout</code>), and offline <code>.aedb</code> (<code>ansys.pyedb</code>) are all first-class targets.</p>
+<p>Yes. In <code>v0.5.0a6</code>, standalone 3D HFSS <code>.aedt</code> (<code>ansys.pyaedt.hfss</code>), generic AEDT (<code>ansys.pyaedt.desktop</code>), HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code> (<code>ansys.pyaedt.hfss3dlayout</code>), and offline <code>.aedb</code> (<code>ansys.pyedb</code>) are all first-class targets.</p>
 </details>
 
 <details>
 <summary><strong>3. How do I upgrade cleanly from <code>v0.4.0a1</code>?</strong></summary>
-<p>Upgrade to <code>ansysem-agent-bridge==0.5.0a5</code> (with <code>--include-deps</code>) and re-run <code>ansysem-agent context-addin install --personal-lib &lt;path&gt;</code>; it automatically removes obsolete pre-v0.5 popover daemons and extra Automation buttons.</p>
+<p>Upgrade to <code>ansysem-agent-bridge==0.5.0a6</code> (with <code>--include-deps</code>) and re-run <code>ansysem-agent context-addin install --personal-lib &lt;path&gt;</code>; it automatically removes obsolete pre-v0.5 popover daemons and extra Automation buttons.</p>
 </details>
 
 - **Guides**: [AEDT Context Guide (`Copy for AI`)](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [Changelog](CHANGELOG.md)

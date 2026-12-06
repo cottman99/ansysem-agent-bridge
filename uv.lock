@@ -8,7 +8,7 @@ resolution-markers = [
 
 [[package]]
 name = "ansysem-agent-bridge"
-version = "0.5.0a5"
+version = "0.5.0a6"
 source = { editable = "." }
 dependencies = [
     { name = "eda-bridge-runtime" },
