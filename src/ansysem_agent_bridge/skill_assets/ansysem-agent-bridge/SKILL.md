@@ -18,6 +18,8 @@ Use the 5 unified MCP tools exposed by `eda-bridge-runtime` directly (do not she
    - `mode="copy_solve"`: explicit opt-in detached solve on a bounded isolated copy under `<agent_home>/isolated_runs/<patch_id>/` (auto-pruned max 3 copies unless explicit `stage_dir` is supplied; skips double AEDT launch when `validate_code` is omitted). Never auto-guess project/design branching—backup/isolation choices (including `$project_vars` and solved `.aedtresults`) belong to the user.
 5. `eda.job`: check progress (`action="status"`), wait (`action="wait"`), cancel (`action="cancel"`), or roll back a live patch (`action="rollback"`).
 
+**Ask before saving**: a step that writes the person's open workspace to disk (`mode="background"`, or live code that saves or solves in place) returns `needs_approval` from `eda-bridge-runtime`. Say what will be saved and why, wait for their yes, then call again with `save_approved=true`; a saved edit leaves the no-prompt rollback path, so say that too. Offer `mode="copy_solve"` when they want their files untouched. AEDT `Analyze` saves the project in place.
+
 ## Copy for AI Context Workflow
 
 AEDT exposes a single **`Copy for AI`** action in the Automation tab and on HFSS / HFSS 3D Layout project-tree right-click menus (zero modal popups).
