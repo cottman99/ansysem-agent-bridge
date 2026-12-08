@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -19,6 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import agent_home, load_config
+
+# Wall-clock time this process reached Python, to split AEDT-side and process start-up time.
+_PROCESS_STARTED_AT = time.time()
 
 CONTEXT_REF_SCHEMA = "eda.context-ref/v1"
 DEFAULT_MCP_SERVER_NAME = "eda-bridge-runtime"
@@ -618,11 +622,46 @@ def capture_context(
     host_tag: str | None = None,
 ) -> dict[str, Any]:
     """Capture active AEDT selection/design/branch, save context-ref/v1, and copy link."""
+    started = time.perf_counter()
     identity = _desktop_identity(scope=scope)
     record = store_context(identity, host_tag=host_tag)
+    stored = time.perf_counter()
     if copy_to_clipboard:
         _copy_text(format_copy_link(record["id"], record["label"]))
+    copied = time.perf_counter()
+    _COPY_STAGES.update(
+        store_ms=round((stored - started) * 1000.0, 1),
+        clipboard_ms=round((copied - stored) * 1000.0, 1),
+    )
     return record
+
+
+_COPY_STAGES: dict[str, Any] = {}
+
+
+def _log_copy_outcome(error: BaseException | None = None) -> None:
+    """Append one line per Copy for AI click: where the time went, or why it failed.
+
+    AEDT no longer waits for this process, so this log is where a failed click shows up.
+    """
+    raw_t0 = os.environ.get("ANSYSEM_COPY_T0")
+    if not raw_t0:
+        return
+    with suppress(Exception):
+        t0 = float(raw_t0)
+        entry: dict[str, Any] = {"at": _utc_now(), "ok": error is None}
+        capture_ms = os.environ.get("ANSYSEM_COPY_CAPTURE_MS")
+        if capture_ms:
+            entry["aedt_capture_ms"] = float(capture_ms)
+        entry["process_start_ms"] = round((_PROCESS_STARTED_AT - t0) * 1000.0, 1)
+        entry.update(_COPY_STAGES)
+        entry["total_ms"] = round((time.time() - t0) * 1000.0, 1)
+        if error is not None:
+            entry["error"] = f"{type(error).__name__}: {error}"
+        logs = agent_home(ensure=True) / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with (logs / "copy-for-ai.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def _prepare_button_process(action: str) -> None:
@@ -668,7 +707,12 @@ def main(action: str = "copy") -> dict[str, Any]:
     _prepare_button_process(action)
     if action != "copy":
         raise ValueError(f"unsupported context action: {action}")
-    record = capture_context()
+    try:
+        record = capture_context()
+    except BaseException as exc:
+        _log_copy_outcome(exc)
+        raise
+    _log_copy_outcome()
     print(format_copy_link(record["id"], record["label"]))
     return record
 

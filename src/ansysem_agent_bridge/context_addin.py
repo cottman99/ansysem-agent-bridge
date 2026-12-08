@@ -161,16 +161,24 @@ def _assets_root() -> Path:
 
 
 def _fast_copy_launcher_source(*, bridge_python: str) -> str:
-    """Direct IronPython Copy for AI launcher (~15-50 ms, zero PyAEDT import, zero popups)."""
+    """Direct IronPython Copy for AI launcher (~15-50 ms, zero PyAEDT import, zero popups).
+
+    AEDT only captures the selection; a detached CPython process stores the context and
+    writes the clipboard. AEDT does not wait for it, so the window never freezes while
+    that process starts. Stage timings and any failure go to ``logs/copy-for-ai.jsonl``.
+    """
     return (
         "# Fast Copy for AI launcher. Runs directly inside AEDT IronPython:\n"
-        "# zero PyAEDT import, zero gRPC reconnect, zero modal popups.\n"
+        "# zero PyAEDT import, zero gRPC reconnect, zero modal popups, no waiting.\n"
         "import json\n"
         "import os\n"
+        "import time\n"
         "\n"
         "_BRIDGE_PYTHON = " + repr(bridge_python) + "\n"
         "\n"
         "def _run_copy_for_ai():\n"
+        "    t0 = float(os.environ.get('ANSYSEM_COPY_T0') or time.time())\n"
+        "    capture_ms = os.environ.get('ANSYSEM_COPY_CAPTURE_MS')\n"
         "    base = os.path.join(\n"
         "        oDesktop.GetPersonalLibDirectory(), 'Toolkits', 'Project', 'CopyAgentContext'\n"
         "    )\n"
@@ -182,6 +190,7 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "            exec(compile(fh.read(), ns_file, 'exec'), ns)\n"
         "        identity = ns['capture'](oDesktop, 'auto')\n"
         "        captured = json.dumps(identity, ensure_ascii=True)\n"
+        "        capture_ms = '%.1f' % ((time.time() - t0) * 1000.0)\n"
         "    if os.name == 'posix':\n"
         "        import subprocessdotnet as subprocess\n"
         "    else:\n"
@@ -189,6 +198,8 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "    env = dict(os.environ)\n"
         "    env['ANSYSEM_CONTEXT_CAPTURE'] = captured\n"
         "    env['ANSYSEM_CONTEXT_BOOTSTRAPPED'] = '1'\n"
+        "    env['ANSYSEM_COPY_T0'] = repr(t0)\n"
+        "    env['ANSYSEM_COPY_CAPTURE_MS'] = capture_ms or ''\n"
         "    if os.name == 'posix':\n"
         "        for key in ('LD_LIBRARY_PATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'TKPATH'):\n"
         "            env.pop(key, None)\n"
@@ -196,10 +207,8 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "    kwargs = {'env': env}\n"
         "    if os.name == 'nt':\n"
         "        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)\n"
-        "    proc = subprocess.Popen(cmd, **kwargs)\n"
-        "    rc = proc.wait()\n"
-        "    if rc != 0:\n"
-        "        oDesktop.AddMessage('', '', 2, 'Copy for AI exited with code ' + str(rc))\n"
+        "    # Detached: AEDT returns to the user at once; the child logs its own outcome.\n"
+        "    subprocess.Popen(cmd, **kwargs)\n"
         "\n"
         "try:\n"
         "    _run_copy_for_ai()\n"

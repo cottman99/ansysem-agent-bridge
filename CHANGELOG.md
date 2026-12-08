@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Copy for AI no longer freezes AEDT**: the menu and Automation launchers start the context/clipboard process detached instead of waiting for it, so AEDT returns to the user right after the ~15–50 ms selection capture. Each click logs its stage timings or its failure to `~/.ansysem-agent/logs/copy-for-ai.jsonl`.
+- **One-action copy for 3D Modeler selections**: AEDT has no public API for the canvas right-click menu, so the add-in now adds **`EDA Agent → Copy for AI`** (`Ctrl+Shift+C`) to the HFSS `3d modeler` menu bar through the same additive, ownership-tracked menu set; uninstall removes only that entry. Re-run `ansysem-agent context-addin install` to pick both up.
+
 ## 0.6.0a1 - 2026-12-06
 
 - **Compatible with `eda-bridge-runtime` v0.6 (`>=0.5.0a5,<0.7`)**: Relax upper dependency bound from `<0.6` to `<0.7` so `ansysem-agent-bridge`, `ads-agent-bridge`, and `virtuoso-agent-bridge` co-install cleanly in one environment alongside `eda-bridge-runtime==0.6.0a1`.
