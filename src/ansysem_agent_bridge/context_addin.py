@@ -160,8 +160,22 @@ def _assets_root() -> Path:
     return Path(__file__).parent / "aedt_addin_assets"
 
 
+def _release_desktop(desktop: Any) -> None:
+    if desktop is None:
+        return
+    release = getattr(desktop, "release_desktop", None)
+    if callable(release):
+        with suppress(Exception):
+            release(close_projects=False, close_on_exit=False)
+
+
 def _fast_copy_launcher_source(*, bridge_python: str, scope: str = "auto") -> str:
-    """Embed a self-contained IronPython callback for the ribbon or one menu scope."""
+    """Embed a self-contained IronPython callback for the ribbon or one menu scope.
+
+    AEDT only captures the selection; a detached CPython process stores the context and
+    writes the clipboard. AEDT never waits for it, so the window does not freeze while
+    that process starts. Stage timings and any failure go to ``logs/copy-for-ai.jsonl``.
+    """
     source = (_assets_root() / "copy_launcher.py").read_text(encoding="utf-8")
     return source + f"\nrun_copy_for_ai(oDesktop, {bridge_python!r}, {scope!r})\n"
 
@@ -205,6 +219,7 @@ def install(
     port: int | None = None,
     process_id: int | None = None,
     profile_id: str | None = None,
+    aedt_root: str | Path | None = None,
 ) -> dict[str, Any]:
     live_args = (version, port, process_id)
     if any(value is not None for value in live_args) and not all(
@@ -218,91 +233,98 @@ def install(
     desktop = None
     if all(value is not None for value in live_args):
         desktop = _connect_desktop(version=str(version), port=int(port), process_id=int(process_id))
-    root = (
-        Path(personal_lib).expanduser().resolve()
-        if personal_lib
-        else _live_personal_lib(desktop)
-        if desktop
-        else _configured_personal_lib(profile_id)
-    )
-    if desktop and personal_lib and root != _live_personal_lib(desktop):
-        raise ValueError(
-            f"Explicit PersonalLib {root} does not match live AEDT PersonalLib "
-            f"{_live_personal_lib(desktop)}"
+    try:
+        root = (
+            Path(personal_lib).expanduser().resolve()
+            if personal_lib
+            else _live_personal_lib(desktop)
+            if desktop
+            else _configured_personal_lib(profile_id)
         )
-    backup = _backup(root)
-    project = root / "Toolkits" / "Project"
-    previous_manifest: dict[str, Any] = {}
-    with suppress(OSError, ValueError):
-        previous_manifest = json.loads((project / MANIFEST).read_text(encoding="utf-8"))
-    _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
-    installed = []
-    for name, asset in TOOLS.items():
-        ok = add_script_to_menu(
-            TOOL_DIRECTORIES[name],
-            script_file=str(_assets_root() / asset),
-            icon_file=str(_pyaedt_icon()),
-            product="Project",
-            copy_to_personal_lib=True,
-            panel=PANEL,
-            personal_lib=str(root),
-            odesktop=desktop.odesktop if desktop else None,
+        if desktop and personal_lib and root != _live_personal_lib(desktop):
+            raise ValueError(
+                f"Explicit PersonalLib {root} does not match live AEDT PersonalLib "
+                f"{_live_personal_lib(desktop)}"
+            )
+        backup = _backup(root)
+        project = root / "Toolkits" / "Project"
+        previous_manifest: dict[str, Any] = {}
+        with suppress(OSError, ValueError):
+            previous_manifest = json.loads((project / MANIFEST).read_text(encoding="utf-8"))
+        _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
+        installed = []
+        for name, asset in TOOLS.items():
+            ok = add_script_to_menu(
+                TOOL_DIRECTORIES[name],
+                script_file=str(_assets_root() / asset),
+                icon_file=str(_pyaedt_icon()),
+                product="Project",
+                copy_to_personal_lib=True,
+                panel=PANEL,
+                personal_lib=str(root),
+                odesktop=desktop.odesktop if desktop else None,
+            )
+            if not ok:
+                raise RuntimeError(f"PyAEDT did not install Context Add-in action: {name}")
+            installed.append(name)
+        # Linux AEDT treats spaces in toolkit script paths as argument separators:
+        # keep the whitespace-free directory (CopyAgentContext) and display "Copy for AI".
+        tab_config = project / "TabConfig.xml"
+        tree = ET.parse(tab_config)
+        for button in tree.iter("button"):
+            for label, directory in TOOL_DIRECTORIES.items():
+                if button.get("label") == directory:
+                    button.set("label", label)
+        tree.write(tab_config, encoding="utf-8", xml_declaration=True)
+
+        tool_dir = project / TOOL_DIRECTORY
+        lib_dir = tool_dir / "Lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_assets_root() / "native_selection.py", lib_dir / "native_selection.py")
+        (tool_dir / "run_pyaedt_toolkit_script.py").write_text(
+            _fast_copy_launcher_source(bridge_python=os.path.abspath(sys.executable)),
+            encoding="utf-8",
         )
-        if not ok:
-            raise RuntimeError(f"PyAEDT did not install Context Add-in action: {name}")
-        installed.append(name)
-    # Linux AEDT treats spaces in toolkit script paths as argument separators:
-    # keep the whitespace-free directory (CopyAgentContext) and display "Copy for AI".
-    tab_config = project / "TabConfig.xml"
-    tree = ET.parse(tab_config)
-    for button in tree.iter("button"):
-        for label, directory in TOOL_DIRECTORIES.items():
-            if button.get("label") == directory:
-                button.set("label", label)
-    tree.write(tab_config, encoding="utf-8", xml_declaration=True)
 
-    tool_dir = project / TOOL_DIRECTORY
-    lib_dir = tool_dir / "Lib"
-    lib_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(_assets_root() / "native_selection.py", lib_dir / "native_selection.py")
-    (tool_dir / "run_pyaedt_toolkit_script.py").write_text(
-        _fast_copy_launcher_source(bridge_python=os.path.abspath(sys.executable)),
-        encoding="utf-8",
-    )
+        from . import context_menu
 
-    from . import context_menu
-
-    menu = context_menu.install(
-        root, desktop=desktop, registration=previous_manifest.get("right_click"), backup=backup
-    )
-    pruned = _prune_stale_artifacts(project)
-    if desktop:
-        desktop.odesktop.RefreshToolkitUI()
-    checksums = {
-        str(path.relative_to(project)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for name in OWNED_DIRECTORIES
-        for path in sorted((project / name).rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
-    }
-    manifest = {"schema_version": 2, **_signature(), "files": checksums, "right_click": menu}
-    (project / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    _remember(root, profile_id)
-    verified = status(root)
-    if verified["automation_status"] != "ready":
-        raise RuntimeError(
-            f"Context Add-in registration failed verification: {verified['actions']}"
+        menu = context_menu.install(
+            root,
+            desktop=desktop,
+            registration=previous_manifest.get("right_click"),
+            backup=backup,
+            aedt_root=aedt_root,
         )
-    return {
-        "status": verified["status"],
-        "personal_lib": str(root),
-        "installed": installed,
-        "pruned": pruned,
-        "refresh_required": desktop is None,
-        "live_session": bool(desktop),
-        "backup": str(backup),
-        "verification": verified,
-        "right_click": verified["right_click"],
-    }
+        pruned = _prune_stale_artifacts(project)
+        if desktop:
+            desktop.odesktop.RefreshToolkitUI()
+        checksums = {
+            str(path.relative_to(project)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for name in OWNED_DIRECTORIES
+            for path in sorted((project / name).rglob("*"))
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        }
+        manifest = {"schema_version": 2, **_signature(), "files": checksums, "right_click": menu}
+        (project / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        _remember(root, profile_id)
+        verified = status(root)
+        if verified["automation_status"] != "ready":
+            raise RuntimeError(
+                f"Context Add-in registration failed verification: {verified['actions']}"
+            )
+        return {
+            "status": verified["status"],
+            "personal_lib": str(root),
+            "installed": installed,
+            "pruned": pruned,
+            "refresh_required": desktop is None,
+            "live_session": bool(desktop),
+            "backup": str(backup),
+            "verification": verified,
+            "right_click": verified["right_click"],
+        }
+    finally:
+        _release_desktop(desktop)
 
 
 def status(personal_lib: str | Path | None = None) -> dict[str, Any]:
@@ -437,61 +459,102 @@ def reconcile_configured(profile_id: str | None = None) -> dict[str, Any]:
 
 def refresh(*, version: str, port: int, process_id: int) -> dict[str, Any]:
     desktop = _connect_desktop(version=version, port=port, process_id=process_id)
-    desktop.odesktop.RefreshToolkitUI()
-    root = _live_personal_lib(desktop)
-    manifest_path = root / "Toolkits" / "Project" / MANIFEST
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        menu = manifest.get("right_click", {})
-        if menu.get("name"):
-            desktop.odesktop.SetCustomMenuSet("Default")
-            desktop.odesktop.SetCustomMenuSet(menu["name"])
-            if str(desktop.odesktop.GetCustomMenuSet()) != menu["name"]:
-                raise RuntimeError("AEDT did not reload the Agent context menu")
-            menu["activation_required"] = False
-            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return {
-        "status": "ready",
-        "version": version,
-        "port": port,
-        "process_id": process_id,
-        "personal_lib": str(root),
-        "refreshed": True,
-    }
+    try:
+        desktop.odesktop.RefreshToolkitUI()
+        root = _live_personal_lib(desktop)
+        manifest_path = root / "Toolkits" / "Project" / MANIFEST
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            menu = manifest.get("right_click", {})
+            if menu.get("name") and menu.get("status") != "permission_denied":
+                previous = str(desktop.odesktop.GetCustomMenuSet())
+                try:
+                    desktop.odesktop.SetCustomMenuSet("Default")
+                    desktop.odesktop.SetCustomMenuSet(menu["name"])
+                except Exception:
+                    with suppress(Exception):
+                        desktop.odesktop.SetCustomMenuSet(previous)
+                    raise
+                if str(desktop.odesktop.GetCustomMenuSet()) != menu["name"]:
+                    with suppress(Exception):
+                        desktop.odesktop.SetCustomMenuSet(previous)
+                    raise RuntimeError("AEDT did not reload the Agent context menu")
+                menu["activation_required"] = False
+                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return {
+            "status": "ready",
+            "version": version,
+            "port": port,
+            "process_id": process_id,
+            "personal_lib": str(root),
+            "refreshed": True,
+        }
+    finally:
+        _release_desktop(desktop)
 
 
-def uninstall(personal_lib: str | Path | None = None) -> dict[str, Any]:
+def uninstall(
+    personal_lib: str | Path | None = None,
+    *,
+    version: str | None = None,
+    port: int | None = None,
+    process_id: int | None = None,
+) -> dict[str, Any]:
     from .config import load_config, save_config
 
-    root = Path(personal_lib).expanduser().resolve() if personal_lib else _configured_personal_lib()
-    backup = _backup(root)
-    project_root = root / "Toolkits" / "Project"
-    from . import context_menu
+    live_args = (version, port, process_id)
+    if any(value is not None for value in live_args) and not all(
+        value is not None for value in live_args
+    ):
+        raise ValueError("version, port, and process_id must be provided together")
+    desktop = None
+    if all(value is not None for value in live_args):
+        desktop = _connect_desktop(version=str(version), port=int(port), process_id=int(process_id))
+    try:
+        root = (
+            Path(personal_lib).expanduser().resolve()
+            if personal_lib
+            else _live_personal_lib(desktop)
+            if desktop
+            else _configured_personal_lib()
+        )
+        backup = _backup(root)
+        project_root = root / "Toolkits" / "Project"
+        from . import context_menu
 
-    with suppress(FileNotFoundError):
-        manifest = json.loads((project_root / MANIFEST).read_text(encoding="utf-8"))
-        context_menu.uninstall(manifest.get("right_click"), backup=backup)
-    removed = []
-    _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
-    for name in (*OWNED_DIRECTORIES, *LEGACY_DIRECTORIES):
-        owned = project_root / name
-        if owned.is_dir():
-            shutil.rmtree(owned)
-            removed.append(name)
-    (project_root / MANIFEST).unlink(missing_ok=True)
-    config = load_config()
-    config["context_addins"] = [
-        record
-        for record in config.get("context_addins", [])
-        if Path(record["personal_lib"]).expanduser().resolve() != root
-    ]
-    save_config(config)
-    return {
-        "status": "removed",
-        "personal_lib": str(root),
-        "removed": removed,
-        "backup": str(backup),
-    }
+        right_click_warning: str | None = None
+        with suppress(FileNotFoundError):
+            manifest = json.loads((project_root / MANIFEST).read_text(encoding="utf-8"))
+            try:
+                context_menu.uninstall(manifest.get("right_click"), backup=backup, desktop=desktop)
+            except PermissionError as exc:
+                right_click_warning = f"Could not update read-only AEDT menu directory: {exc}"
+        removed = []
+        _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
+        for name in (*OWNED_DIRECTORIES, *LEGACY_DIRECTORIES):
+            owned = project_root / name
+            if owned.is_dir():
+                shutil.rmtree(owned)
+                removed.append(name)
+        (project_root / MANIFEST).unlink(missing_ok=True)
+        config = load_config()
+        config["context_addins"] = [
+            record
+            for record in config.get("context_addins", [])
+            if Path(record["personal_lib"]).expanduser().resolve() != root
+        ]
+        save_config(config)
+        result: dict[str, Any] = {
+            "status": "removed",
+            "personal_lib": str(root),
+            "removed": removed,
+            "backup": str(backup),
+        }
+        if right_click_warning:
+            result["right_click_warning"] = right_click_warning
+        return result
+    finally:
+        _release_desktop(desktop)
 
 
 def _remove_owned_buttons(root: Path, *, panels: tuple[str, ...]) -> None:

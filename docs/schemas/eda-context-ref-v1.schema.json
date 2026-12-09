@@ -45,6 +45,7 @@
       "properties": {
         "pid": { "type": ["integer", "null"] },
         "port": { "type": ["integer", "null"] },
+        "transport": { "enum": ["grpc", "com"] },
         "display": { "type": ["string", "null"] },
         "session_id": { "type": ["string", "null"] }
       }
@@ -66,6 +67,7 @@
       "type": "array",
       "items": { "type": "string" }
     },
+    "branch_item_unresolved": { "type": "boolean" },
     "bbox_uu": { "type": ["array", "object", "null"] },
     "revision": {
       "type": "object",

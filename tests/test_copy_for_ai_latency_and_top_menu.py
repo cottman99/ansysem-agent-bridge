@@ -5,12 +5,12 @@ import os
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from ansysem_agent_bridge import aedt_context_tool, context_addin, context_menu
-from ansysem_agent_bridge.aedt_addin_assets import native_selection
 
 NS = {"m": context_menu.NS}
 
@@ -102,21 +102,24 @@ def test_each_click_logs_where_the_time_went(tmp_path, monkeypatch):
     assert failed["ok"] is False and "Select an AEDT design" in failed["error"]
 
 
-@pytest.mark.parametrize("phase", ["capture", "size", "spawn"])
+@pytest.mark.parametrize("phase", ["capture", "spawn"])
 @pytest.mark.parametrize("callback", ["ribbon", "menu"])
 def test_native_failures_log_even_before_a_worker_starts(tmp_path, monkeypatch, phase, callback):
     monkeypatch.setenv("ANSYSEM_AGENT_HOME", str(tmp_path / "agent"))
     assets = tmp_path / "Toolkits/Project/CopyAgentContext/Lib"
     assets.mkdir(parents=True)
     if phase != "capture":
-        size = 30000 if phase == "size" else 1
         (assets / "native_selection.py").write_text(
-            f"def capture(desktop, scope):\n    return {{'name': 'x' * {size}}}\n",
+            "def capture(desktop, scope):\n    return {'name': u'\\u5929\\u7ebf'}\n",
             encoding="utf-8",
         )
+    snapshots = []
 
-    def fail_to_spawn(*args, **kwargs):
-        assert kwargs["env"]["ANSYSEM_CONTEXT_CAPTURE"] == '{"name": "x"}'
+    def fail_to_spawn(command, **kwargs):
+        assert "ANSYSEM_CONTEXT_CAPTURE" not in kwargs["env"]
+        snapshot = command[command.index("--snapshot-file") + 1]
+        snapshots.append(snapshot)
+        assert json.loads(Path(snapshot).read_text(encoding="utf-8")) == {"name": "天线"}
         raise OSError("worker executable unavailable")
 
     if os.name == "posix":
@@ -140,26 +143,4 @@ def test_native_failures_log_even_before_a_worker_starts(tmp_path, monkeypatch, 
     assert entry["phase"] == ("spawn" if phase == "spawn" else "capture")
     assert entry["error"] in messages[0][-1]
     assert entry["total_ms"] >= entry["aedt_capture_ms"] >= 0
-
-
-def test_capture_falls_back_to_3d_modeler_without_get_active_editor():
-    editor = SimpleNamespace(GetSelections=lambda: ["GateAir"])
-    requested = []
-    design = SimpleNamespace(
-        GetName=lambda: "Design",
-        GetDesignType=lambda: "HFSS",
-        SetActiveEditor=lambda name: requested.append(name) or editor,
-    )
-    project = SimpleNamespace(
-        GetName=lambda: "Project",
-        GetPath=lambda: "scratch",
-        GetActiveDesign=lambda: design,
-    )
-    desktop = SimpleNamespace(
-        GetActiveProject=lambda: project,
-        GetProcessID=lambda: 123,
-        GetGrpcServerPort=lambda: 50051,
-        GetVersion=lambda: "2026.1",
-    )
-    assert native_selection.capture(desktop, "canvas")["selection"]["objects"] == ["GateAir"]
-    assert requested == ["3D Modeler"]
+    assert all(not os.path.exists(path) for path in snapshots)

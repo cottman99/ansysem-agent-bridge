@@ -9,73 +9,485 @@ import socket
 from datetime import datetime
 
 try:
-    text_type = unicode  # noqa: F821 -- AEDT IronPython 2
+    _TEXT_TYPE = unicode  # noqa: F821 -- AEDT IronPython 2
 except NameError:
-    text_type = str
+    _TEXT_TYPE = str
+
+
+def _to_text(value):
+    """Convert value to text safely in both AEDT IronPython 2.7 and CPython 3.
+
+    In IronPython 2.7, calling ``str`` or an alias of ``unicode`` on a non-ASCII
+    string invokes ASCII encoding and raises ``UnicodeEncodeError``. Returning
+    existing text instances directly avoids that IronPython runtime bug.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, _TEXT_TYPE):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    try:
+        return "%s" % (value,)
+    except Exception:
+        return repr(value)
+
+
+_NON_SELECTION_EDITOR_TOKENS = (
+    "report",
+    "xy plot",
+    "polar plot",
+    "smith chart",
+    "data table",
+    "rectangular plot",
+    "radiation pattern",
+    "eye diagram",
+)
 
 
 def _names(values):
-    return [text_type(value) for value in (values or [])]
+    return [_to_text(value) for value in (values or [])]
+
+
+def _safe_child_names(node):
+    if node is None or "GetChildNames" not in dir(node):
+        return []
+    try:
+        return _names(node.GetChildNames())
+    except Exception:
+        return []
+
+
+def _safe_child_object(node, name):
+    if node is None or "GetChildObject" not in dir(node):
+        return None
+    try:
+        return node.GetChildObject(name)
+    except Exception:
+        return None
 
 
 def _descendants(node, depth, prefix):
     if depth == 0:
         return [{"name": prefix[-1], "path": prefix}]
     result = []
-    for name in _names(node.GetChildNames()):
+    for name in _safe_child_names(node):
         path = prefix + [name]
         if depth == 1:
             result.append({"name": name, "path": path})
         else:
-            child = node.GetChildObject(name)
+            child = _safe_child_object(node, name)
             if child is not None:
                 result.extend(_descendants(child, depth - 1, path))
     return result
 
 
+def _strip_tree_label(label):
+    text = _to_text(label).strip()
+    if text.endswith("*"):
+        text = text[:-1].rstrip()
+    return text
+
+
+def _tree_label_matches(tree_label, candidate):
+    cleaned = _strip_tree_label(tree_label)
+    target = _to_text(candidate).strip()
+    if not cleaned or not target:
+        return False
+    if cleaned == target:
+        return True
+    return any(cleaned.startswith(target + sep) for sep in (" (", " :", " ["))
+
+
+def _probe_uia_context(pid):
+    """Best-effort Windows UI Automation probe for the active AEDT focus/tree chain.
+
+    Runs only on Windows inside IronPython/.NET when UIAutomationClient is available.
+    Never shows dialogs, never mutates AEDT state, and fails gracefully to None.
+    """
+    if os.name != "nt" or not pid:
+        return None
+    try:
+        import clr  # type: ignore[import-not-found]
+
+        clr.AddReference("UIAutomationClient")
+        clr.AddReference("UIAutomationTypes")
+        import System.Windows.Automation as uia  # type: ignore[import-not-found]
+
+        el = uia.AutomationElement.FocusedElement
+        if el is None:
+            return None
+        if int(el.Current.ProcessId) != int(pid):
+            return None
+        focused_name = _to_text(el.Current.Name).strip()
+        focused_type = _to_text(el.Current.ControlType.ProgrammaticName)
+        walker = uia.TreeWalker.ControlViewWalker
+        tree_chain = []
+        ancestors = []
+        cur = el
+        steps = 0
+        while cur is not None and steps < 16:
+            steps += 1
+            try:
+                cur_pid = int(cur.Current.ProcessId)
+            except Exception:
+                break
+            if cur_pid != int(pid):
+                break
+            ctype = _to_text(cur.Current.ControlType.ProgrammaticName)
+            cname = _to_text(cur.Current.Name).strip()
+            ancestors.append({"name": cname, "type": ctype})
+            if ctype == "ControlType.TreeItem" and cname:
+                tree_chain.append(cname)
+            try:
+                cur = walker.GetParent(cur)
+            except Exception:
+                break
+        tree_chain.reverse()
+        ancestors.reverse()
+        return {
+            "focused_name": focused_name,
+            "focused_type": focused_type,
+            "tree_chain": tree_chain,
+            "ancestors": ancestors,
+        }
+    except Exception:
+        return None
+
+
+def _open_projects(odesktop, active_project):
+    projects = []
+    if "GetProjects" in dir(odesktop):
+        try:
+            raw = odesktop.GetProjects()
+            if raw:
+                projects = list(raw)
+        except Exception:
+            projects = []
+    if active_project is not None and active_project not in projects:
+        projects.insert(0, active_project)
+    return projects
+
+
+def _project_designs(project, active_design=None):
+    designs = []
+    if project is not None and "GetDesigns" in dir(project):
+        try:
+            raw = project.GetDesigns()
+            if raw:
+                designs = list(raw)
+        except Exception:
+            designs = []
+    if active_design is not None and active_design not in designs:
+        designs.insert(0, active_design)
+    return designs
+
+
+def _clean_design_name(design):
+    if design is None:
+        return None
+    return _to_text(design.GetName()).split(";")[-1]
+
+
+def _resolve_tree_project_and_design(odesktop, project, design, scope, uia_info):
+    """Prevent inactive project/design right-click traps using the UIA tree chain."""
+    if not uia_info or scope in ("auto", "canvas"):
+        return project, design
+    chain = [_to_text(x).strip() for x in (uia_info.get("tree_chain") or []) if x]
+    if not chain:
+        return project, design
+
+    # Match clicked project against open projects without mutating AEDT active state.
+    open_projs = _open_projects(odesktop, project)
+    matched_proj = None
+    proj_idx = -1
+    for idx, label in enumerate(chain):
+        for cand in open_projs:
+            try:
+                cand_name = _to_text(cand.GetName())
+            except Exception:
+                continue
+            if _tree_label_matches(label, cand_name):
+                matched_proj = cand
+                proj_idx = idx
+                break
+        if matched_proj is not None:
+            break
+    if matched_proj is not None:
+        project = matched_proj
+    elif scope in ("project", "design") or scope.startswith(("tree:", "definitions")):
+        # If the UIA tree root clearly identifies another project name not in GetProjects,
+        # refuse to silently copy the wrong active project.
+        active_proj_name = _to_text(project.GetName())
+        top_label = _strip_tree_label(chain[0])
+        if (
+            scope == "project"
+            and top_label
+            and not _tree_label_matches(top_label, active_proj_name)
+        ):
+            raise RuntimeError(
+                "Right-clicked project '%s' does not match active project '%s'. "
+                "Activate the target project first and retry Copy for AI."
+                % (top_label, active_proj_name)
+            )
+        if (
+            len(chain) >= 2
+            and top_label
+            and not _tree_label_matches(top_label, active_proj_name)
+            and (
+                scope == "design"
+                or (
+                    scope.startswith("definitions")
+                    and any(_tree_label_matches(lbl, "Definitions") for lbl in chain[1:])
+                )
+                or (
+                    scope.startswith("tree:")
+                    and any(
+                        _tree_label_matches(lbl, scope[len("tree:") :].split("/")[0])
+                        for lbl in chain[1:]
+                    )
+                )
+            )
+        ):
+            raise RuntimeError(
+                "Right-clicked project '%s' does not match active project '%s'. "
+                "Activate the target project first and retry Copy for AI."
+                % (top_label, active_proj_name)
+            )
+
+    if scope == "project" or scope.startswith("definitions"):
+        return project, design
+
+    # Match clicked design against designs in the resolved project (read-only).
+    try:
+        proj_active_design = project.GetActiveDesign()
+    except Exception:
+        proj_active_design = design
+    designs = _project_designs(project, proj_active_design)
+    search_slice = chain[proj_idx + 1 :] if proj_idx >= 0 else chain
+    matched_design = None
+    for label in search_slice:
+        for cand in designs:
+            try:
+                cand_name = _clean_design_name(cand)
+            except Exception:
+                continue
+            if _tree_label_matches(label, cand_name):
+                matched_design = cand
+                break
+        if matched_design is not None:
+            break
+    if matched_design is not None:
+        return project, matched_design
+
+    active_design_name = _clean_design_name(proj_active_design)
+    if scope == "design" and search_slice:
+        clicked_design = _strip_tree_label(search_slice[-1])
+        if (
+            clicked_design
+            and active_design_name
+            and not _tree_label_matches(clicked_design, active_design_name)
+        ):
+            raise RuntimeError(
+                "Right-clicked design '%s' does not match active design '%s'. "
+                "Activate the target design first and retry Copy for AI."
+                % (clicked_design, active_design_name)
+            )
+    elif scope.startswith("tree:") and search_slice:
+        branch = scope[len("tree:") :].split("/")[0]
+        branch_idx = -1
+        for idx, label in enumerate(search_slice):
+            if _tree_label_matches(label, branch):
+                branch_idx = idx
+                break
+        if branch_idx >= 1:
+            clicked_design = _strip_tree_label(search_slice[branch_idx - 1])
+            if (
+                clicked_design
+                and active_design_name
+                and not _tree_label_matches(clicked_design, active_design_name)
+            ):
+                raise RuntimeError(
+                    "Right-clicked design '%s' does not match active design '%s'. "
+                    "Activate the target design first and retry Copy for AI."
+                    % (clicked_design, active_design_name)
+                )
+    return project, proj_active_design
+
+
+def _match_clicked_branch_item(branch, depth, choices, uia_info, base_depth):
+    """Match a Windows UIA focused tree item against known descendants of a branch."""
+    if not uia_info or not branch or depth <= 0 or not choices:
+        return None
+    chain = [_to_text(x).strip() for x in (uia_info.get("tree_chain") or []) if x]
+    if not chain:
+        return None
+    branch_idx = -1
+    for idx in range(len(chain) - 1, -1, -1):
+        if _tree_label_matches(chain[idx], branch):
+            branch_idx = idx
+            break
+    if branch_idx < 0:
+        return None
+    tail = chain[branch_idx + 1 :]
+    if not tail:
+        return None
+    matches = []
+    for item in choices:
+        rel_segments = item["path"][base_depth:]
+        if len(rel_segments) != len(tail):
+            continue
+        if all(_tree_label_matches(tail[i], rel_segments[i]) for i in range(len(tail))):
+            matches.append(rel_segments)
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and len(tail) >= 1:
+        # Fallback: some AEDT tree items collapse intermediate labels; match leaf uniquely.
+        leaf = tail[-1]
+        leaf_matches = [
+            item["path"][base_depth:]
+            for item in choices
+            if item["path"][base_depth:] and _tree_label_matches(leaf, item["path"][-1])
+        ]
+        if len(leaf_matches) == 1:
+            return leaf_matches[0]
+    return None
+
+
+def _is_non_selection_editor(name):
+    lowered = _to_text(name).strip().lower()
+    if not lowered:
+        return False
+    return any(tok in lowered for tok in _NON_SELECTION_EDITOR_TOKENS)
+
+
+def _detect_non_canvas_focus(design, uia_info):
+    """Detect when focus is on the Project Manager tree or a Report/Plot window."""
+    if not uia_info:
+        return None, None
+    focused_type = _to_text(uia_info.get("focused_type"))
+    tree_chain = uia_info.get("tree_chain") or []
+    if focused_type == "ControlType.TreeItem" and tree_chain:
+        return "project-tree", None
+
+    report_names = []
+    results_node = _safe_child_object(design, "Results")
+    if results_node is not None:
+        report_names = _safe_child_names(results_node)
+
+    candidates = []
+    focused_name = _to_text(uia_info.get("focused_name")).strip()
+    if focused_name:
+        candidates.append((focused_name, focused_type))
+    for anc in uia_info.get("ancestors") or []:
+        aname = _to_text(anc.get("name")).strip()
+        atype = _to_text(anc.get("type"))
+        if aname and atype in (
+            "ControlType.Document",
+            "ControlType.Pane",
+            "ControlType.TabItem",
+            "ControlType.Window",
+        ):
+            candidates.append((aname, atype))
+
+    for cname, _ in candidates:
+        for rname in report_names:
+            if _tree_label_matches(cname, rname):
+                return "report", rname
+        if _is_non_selection_editor(cname):
+            return "report", cname
+    return None, None
+
+
 def _editor_name(design, editor=None):
     if editor is not None and "GetEditorName" in dir(editor):
         try:
-            name = text_type(editor.GetEditorName())
+            name = _to_text(editor.GetEditorName())
             if name:
                 return name
         except Exception:
             pass
     if design is None:
         return None
-    dtype = text_type(design.GetDesignType())
+    dtype = _to_text(design.GetDesignType())
     if "Layout" in dtype:
         return "Layout"
-    if "HFSS" in dtype or "Maxwell" in dtype or "Q3D" in dtype:
+    if "Circuit" in dtype or "Twin Builder" in dtype or "Simplorer" in dtype:
+        return "SchematicEditor"
+    if (
+        "HFSS" in dtype
+        or "Maxwell" in dtype
+        or "Q3D" in dtype
+        or "2D Extractor" in dtype
+        or "Icepak" in dtype
+        or "Mechanical" in dtype
+    ):
         return "3D Modeler"
     return dtype
 
 
-def capture(odesktop, scope="auto"):
+def _read_grpc_port(odesktop):
+    if "GetGrpcServerPort" not in dir(odesktop):
+        return None
+    try:
+        raw_port = int(odesktop.GetGrpcServerPort())
+        return raw_port if raw_port > 0 else None
+    except Exception:
+        return None
+
+
+def capture(odesktop, scope="auto", _uia_probe=None):
     """Return an immediate selection or branch snapshot without modal pickers."""
     project = odesktop.GetActiveProject()
     if project is None:
         raise RuntimeError("Select an AEDT project first.")
-    project_name = text_type(project.GetName())
-    design = project.GetActiveDesign()
-    design_name = text_type(design.GetName()).split(";")[-1] if design else None
     pid = int(odesktop.GetProcessID())
-    port = int(odesktop.GetGrpcServerPort())
+    port = _read_grpc_port(odesktop)
+    transport = "grpc" if port else "com"
     display = os.environ.get("DISPLAY")
+    probe_fn = _uia_probe if _uia_probe is not None else _probe_uia_context
+    try:
+        uia_info = probe_fn(pid)
+    except Exception:
+        uia_info = None
+
+    try:
+        design = project.GetActiveDesign()
+    except Exception:
+        design = None
+
+    project, design = _resolve_tree_project_and_design(odesktop, project, design, scope, uia_info)
+
+    project_name = _to_text(project.GetName())
+    design_name = _clean_design_name(design)
+    raw_proj_dir = ""
+    if "GetPath" in dir(project):
+        try:
+            raw_proj_dir = _to_text(project.GetPath()).strip()
+        except Exception:
+            raw_proj_dir = ""
+    project_path = os.path.join(raw_proj_dir, project_name + ".aedt") if raw_proj_dir else ""
+    try:
+        version = _to_text(odesktop.GetVersion()).split()[0][:6]
+    except Exception:
+        version = ""
+    session_id = ("aedt-%d-%d" % (pid, port)) if port else ("aedt-%d-com" % pid)
     identity = {
-        "project": os.path.join(text_type(project.GetPath()), project_name + ".aedt"),
+        "project": project_path,
         "project_name": project_name,
         "design": design_name,
-        "version": str(odesktop.GetVersion()).split()[0][:6],
-        "hostname": text_type(socket.gethostname()),
+        "version": version,
+        "hostname": _to_text(socket.gethostname()),
         "process_id": pid,
         "port": port,
+        "transport": transport,
         "display": display,
         "session": {
             "pid": pid,
             "port": port,
+            "transport": transport,
             "display": display,
-            "session_id": "aedt-%d-%d" % (pid, port),
+            "session_id": session_id,
         },
         "captured_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "branch_items": [],
@@ -83,51 +495,71 @@ def capture(odesktop, scope="auto"):
     path = [project_name]
     if scope == "project" or scope.startswith("definitions"):
         identity["design"] = None
-        identity["designs"] = [text_type(d.GetName()).split(";")[-1] for d in project.GetDesigns()]
+        identity["designs"] = [_clean_design_name(d) for d in _project_designs(project)]
         identity["editor"] = None
     elif design is None:
         raise RuntimeError("Select an AEDT design first.")
     else:
         path.append(design_name)
-        identity["design_type"] = text_type(design.GetDesignType())
+        identity["design_type"] = _to_text(design.GetDesignType())
         identity["editor"] = _editor_name(design)
     if scope in ("auto", "canvas"):
-        try:
-            editor = design.GetActiveEditor()
-        except AttributeError:
-            editor = None
-        if editor is None or "GetSelections" not in dir(editor):
-            dtype = text_type(design.GetDesignType())
-            fallback_ed = "Layout" if "Layout" in dtype else "3D Modeler"
-            try:
-                editor = design.SetActiveEditor(fallback_ed)
-            except Exception:
-                editor = None
-        if editor is None or "GetSelections" not in dir(editor):
-            if scope == "canvas":
-                raise RuntimeError("The active editor does not expose a selection API.")
+        # Never call design.SetActiveEditor(...) during read-only Copy for AI:
+        # mutating the active editor hijacks Report/Plot/Tree views.
+        non_canvas_source, non_canvas_name = (
+            _detect_non_canvas_focus(design, uia_info) if scope == "auto" else (None, None)
+        )
+        if non_canvas_source is not None:
+            if non_canvas_name:
+                identity["editor"] = non_canvas_name
+            identity["focus_source"] = non_canvas_source
+            scope = "design"
         else:
-            identity["editor"] = _editor_name(design, editor)
-            names = _names(editor.GetSelections())
-            hierarchy = (
-                _names(editor.GetSelectionsInHierarchy())
-                if "GetSelectionsInHierarchy" in dir(editor)
-                else names
-            ) or names
-            if names or hierarchy:
-                identity["scope"] = "selection"
-                identity["target_kind"] = "selection"
-                identity["selection"] = {
-                    "source": "canvas",
-                    "editor": identity["editor"],
-                    "objects": names,
-                    "hierarchy": hierarchy,
-                    "path": path,
-                }
-                return identity
-            if scope == "canvas":
-                raise RuntimeError("Select objects on the canvas before copying the selection.")
-        scope = "design"
+            editor = None
+            if "GetActiveEditor" in dir(design):
+                try:
+                    editor = design.GetActiveEditor()
+                except Exception:
+                    editor = None
+            active_ed_name = _editor_name(design, editor) if editor is not None else None
+            if (
+                editor is None
+                or "GetSelections" not in dir(editor)
+                or _is_non_selection_editor(active_ed_name)
+            ):
+                if active_ed_name:
+                    identity["editor"] = active_ed_name
+                if scope == "canvas":
+                    raise RuntimeError("The active editor does not expose a selection API.")
+                scope = "design"
+            else:
+                identity["editor"] = active_ed_name
+                try:
+                    names = _names(editor.GetSelections())
+                except Exception:
+                    names = []
+                hierarchy = names
+                if "GetSelectionsInHierarchy" in dir(editor):
+                    try:
+                        raw_hier = _names(editor.GetSelectionsInHierarchy())
+                        if raw_hier:
+                            hierarchy = raw_hier
+                    except Exception:
+                        hierarchy = names
+                if names or hierarchy:
+                    identity["scope"] = "selection"
+                    identity["target_kind"] = "selection"
+                    identity["selection"] = {
+                        "source": "canvas",
+                        "editor": identity["editor"],
+                        "objects": names,
+                        "hierarchy": hierarchy,
+                        "path": path,
+                    }
+                    return identity
+                if scope == "canvas":
+                    raise RuntimeError("Select objects on the canvas before copying the selection.")
+                scope = "design"
     if scope in ("project", "design"):
         identity["scope"] = scope
         identity["target_kind"] = scope
@@ -152,17 +584,36 @@ def capture(odesktop, scope="auto"):
     identity["selection"] = {"source": "project-tree", "path": path}
     depth = segments.count("Item")
     branch_items = []
-    if branch and "GetChildObject" in dir(owner):
-        try:
-            node = owner.GetChildObject(branch)
-        except Exception:
-            node = None
+    choices = []
+    base_depth = len(path)
+    if branch:
+        node = _safe_child_object(owner, branch)
         if node is not None:
             if depth:
                 choices = _descendants(node, depth, path)
-                base_depth = len(path)
                 branch_items = [" / ".join(item["path"][base_depth:]) for item in choices[:200]]
-            elif "GetChildNames" in dir(node):
-                branch_items = _names(node.GetChildNames())[:200]
+            else:
+                branch_items = _safe_child_names(node)[:200]
     identity["branch_items"] = branch_items
+    if depth:
+        matched_segments = _match_clicked_branch_item(branch, depth, choices, uia_info, base_depth)
+        if matched_segments:
+            resolved_label = " / ".join(matched_segments)
+            full_path = path + matched_segments
+            identity["branch_item_unresolved"] = False
+            identity["resolved_item"] = resolved_label
+            identity["selection"] = {
+                "source": "project-tree",
+                "path": full_path,
+                "items": [
+                    {
+                        "name": resolved_label,
+                        "kind": "tree-item",
+                        "hierarchy": "/".join(full_path),
+                    }
+                ],
+            }
+        else:
+            identity["branch_item_unresolved"] = True
+            identity["selection"]["branch_item_unresolved"] = True
     return identity

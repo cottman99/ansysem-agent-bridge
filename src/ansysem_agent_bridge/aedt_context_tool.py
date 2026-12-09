@@ -39,6 +39,12 @@ _FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 CONTEXT_RETENTION_KEEP = 200
 CONTEXT_RETENTION_PRUNE_THRESHOLD = 220
 _VALID_SCOPES = frozenset({"selection", "design", "workspace", "project", "branch", "dds"})
+_FACE_RE = re.compile(r"^Face\d+$")
+_EDGE_RE = re.compile(r"^Edge\d+$")
+_VERTEX_RE = re.compile(r"^Vertex\d+$")
+_CS_RE = re.compile(r"^(?:Global|RelativeCS\d*|FaceCS\d*|ObjectCS\d*)$")
+_WIN_CLIPBOARD_RETRIES = 8
+_WIN_CLIPBOARD_RETRY_SLEEP_S = 0.015
 
 
 def _utc_now() -> str:
@@ -229,26 +235,89 @@ def _sanitize_label(text: str) -> str:
     return re.sub(r"[\]\r\n]+", " ", text).strip()
 
 
+def _classify_selection_name(name: str) -> str:
+    clean = str(name or "").strip()
+    leaf = clean.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    if _FACE_RE.fullmatch(leaf):
+        return "face"
+    if _EDGE_RE.fullmatch(leaf):
+        return "edge"
+    if _VERTEX_RE.fullmatch(leaf):
+        return "vertex"
+    if _CS_RE.fullmatch(leaf):
+        return "coordinate_system"
+    return "object"
+
+
+def _hierarchy_matches_object(hier: str, obj: str) -> bool:
+    return hier == obj or hier.endswith("/" + obj) or hier.endswith(":" + obj)
+
+
 def _normalize_selection(raw_selection: Any) -> list[dict[str, Any]]:
     if isinstance(raw_selection, list):
         items: list[dict[str, Any]] = []
         for entry in raw_selection:
             if isinstance(entry, dict) and entry.get("name"):
-                items.append(dict(entry))
+                item = dict(entry)
+                item.setdefault("kind", _classify_selection_name(str(item["name"])))
+                items.append(item)
             elif isinstance(entry, str) and entry.strip():
-                items.append({"name": entry.strip(), "kind": "object"})
+                clean = entry.strip()
+                items.append({"name": clean, "kind": _classify_selection_name(clean)})
         return items
     if not isinstance(raw_selection, dict):
         return []
+    raw_items = raw_selection.get("items")
+    if isinstance(raw_items, list) and raw_items:
+        return _normalize_selection(raw_items)
     objects = [str(x) for x in (raw_selection.get("objects") or []) if str(x)]
     hierarchy = [str(x) for x in (raw_selection.get("hierarchy") or []) if str(x)]
-    names = objects or hierarchy
+    if not objects and not hierarchy:
+        return []
+    if not objects:
+        return [
+            {
+                "name": h.rsplit("/", 1)[-1],
+                "kind": _classify_selection_name(h),
+                **({"hierarchy": h} if "/" in h else {}),
+            }
+            for h in hierarchy
+        ]
+
     result: list[dict[str, Any]] = []
-    for idx, name in enumerate(names):
-        item: dict[str, Any] = {"name": name, "kind": "object"}
-        if idx < len(hierarchy) and hierarchy[idx] != name:
-            item["hierarchy"] = hierarchy[idx]
+    if len(objects) == len(hierarchy) and all(
+        _hierarchy_matches_object(hierarchy[i], objects[i]) for i in range(len(objects))
+    ):
+        for obj, hier in zip(objects, hierarchy, strict=True):
+            item: dict[str, Any] = {"name": obj, "kind": _classify_selection_name(obj)}
+            if hier != obj:
+                item["hierarchy"] = hier
+            result.append(item)
+        return result
+
+    used_hier: set[int] = set()
+    for obj in objects:
+        item = {"name": obj, "kind": _classify_selection_name(obj)}
+        matched_idx = next(
+            (
+                idx
+                for idx, hier in enumerate(hierarchy)
+                if idx not in used_hier and _hierarchy_matches_object(hier, obj)
+            ),
+            None,
+        )
+        if matched_idx is not None:
+            used_hier.add(matched_idx)
+            if hierarchy[matched_idx] != obj:
+                item["hierarchy"] = hierarchy[matched_idx]
         result.append(item)
+    for idx, hier in enumerate(hierarchy):
+        if idx not in used_hier:
+            leaf = hier.rsplit("/", 1)[-1]
+            extra: dict[str, Any] = {"name": leaf, "kind": _classify_selection_name(hier)}
+            if hier != leaf:
+                extra["hierarchy"] = hier
+            result.append(extra)
     return result
 
 
@@ -281,8 +350,8 @@ def build_context_ref(
     project_name = str(
         identity.get("project_name") or (Path(project_path).stem if project_path else "AEDT")
     )
-    design_name = str(identity.get("design") or "")
-    design_or_cellview = design_name if design_name else project_name
+    design_name = str(identity.get("design") or "").strip()
+    design_or_cellview = "" if (scope == "project" or not design_name) else design_name
 
     raw_sel = identity.get("selection")
     selection_list = _normalize_selection(raw_sel)
@@ -295,17 +364,23 @@ def build_context_ref(
 
     raw_session = identity.get("session") if isinstance(identity.get("session"), dict) else {}
     pid = raw_session.get("pid", identity.get("process_id"))
-    port = raw_session.get("port", identity.get("port"))
+    raw_port = raw_session.get("port", identity.get("port"))
+    port = int(raw_port) if (raw_port is not None and int(raw_port) > 0) else None
     display = raw_session.get("display", identity.get("display"))
+    raw_transport = raw_session.get("transport", identity.get("transport"))
     session_id = raw_session.get("session_id")
-    if not session_id and pid is not None and port is not None:
-        session_id = f"aedt-{int(pid)}-{int(port)}"
-    session = {
+    if not session_id and pid is not None:
+        session_id = f"aedt-{int(pid)}-{port}" if port is not None else f"aedt-{int(pid)}-com"
+    session: dict[str, Any] = {
         "pid": int(pid) if pid is not None else None,
-        "port": int(port) if port is not None else None,
+        "port": port,
         "display": str(display) if display else None,
         "session_id": str(session_id) if session_id else None,
     }
+    if raw_transport in {"grpc", "com"}:
+        session["transport"] = str(raw_transport)
+    elif pid is not None and port is None:
+        session["transport"] = "com"
 
     display_target = project_name if scope == "project" else (design_name or project_name)
     if scope == "selection" and selection_list:
@@ -319,13 +394,17 @@ def build_context_ref(
             if path_parts:
                 branch_name = str(path_parts[-1])
         branch_name = branch_name or "Branch"
-        label = f"{eda_head} · {display_target} · {branch_name}"
+        resolved_item = str(identity.get("resolved_item") or "").strip()
+        if resolved_item:
+            label = f"{eda_head} · {display_target} · {branch_name}/{resolved_item}"
+        else:
+            label = f"{eda_head} · {display_target} · {branch_name}"
     else:
         label = f"{eda_head} · {display_target}"
     label = _sanitize_label(label)
     markdown = f"[{label}]({uri})"
 
-    return {
+    record: dict[str, Any] = {
         "schema": CONTEXT_REF_SCHEMA,
         "id": cid,
         "uri": uri,
@@ -345,10 +424,13 @@ def build_context_ref(
         "bbox_uu": identity.get("bbox_uu"),
         "revision": _fast_stat_revision(project_path),
     }
+    if "branch_item_unresolved" in identity:
+        record["branch_item_unresolved"] = bool(identity["branch_item_unresolved"])
+    return record
 
 
 def _write_atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    tmp = path.parent / f"{path.name}.tmp.{os.getpid()}"
+    tmp = path.parent / f"{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as stream:
             json.dump(payload, stream, ensure_ascii=False, indent=2)
@@ -444,28 +526,45 @@ def list_context_refs(*, limit: int = 20) -> list[dict[str, Any]]:
     return records[:bounded]
 
 
-def _desktop_identity(*, scope: str = "auto") -> dict[str, Any]:
+def _validate_snapshot_session(identity: dict[str, Any]) -> dict[str, Any]:
+    env_pid = os.environ.get("PYAEDT_PROCESS_ID")
+    env_port = os.environ.get("PYAEDT_DESKTOP_PORT")
+    sess = identity.get("session") if isinstance(identity.get("session"), dict) else {}
+    cap_pid = sess.get("pid", identity.get("process_id"))
+    cap_port = sess.get("port", identity.get("port"))
+    env_port_int = int(env_port) if (env_port and env_port.lstrip("-").isdigit()) else 0
+    cap_port_int = int(cap_port) if cap_port is not None else 0
+    if (
+        env_pid
+        and cap_pid is not None
+        and int(env_pid) != int(cap_pid)
+        or env_port_int > 0
+        and cap_port_int > 0
+        and env_port_int != cap_port_int
+    ):
+        raise RuntimeError("The menu selection belongs to a different AEDT session.")
+    return identity
+
+
+def _desktop_identity(
+    *,
+    scope: str = "auto",
+    snapshot_file: str | Path | None = None,
+) -> dict[str, Any]:
     """IronPython-first identity capture: zero ansys.aedt.core import when snapshot is provided."""
+    if snapshot_file is not None:
+        raw = Path(snapshot_file).read_text(encoding="utf-8")
+        identity = json.loads(raw)
+        if not isinstance(identity, dict):
+            raise RuntimeError("Invalid AEDT capture snapshot.")
+        return _validate_snapshot_session(identity)
+
     snapshot = os.environ.pop("ANSYSEM_CONTEXT_CAPTURE", None)
     if snapshot:
         identity = json.loads(snapshot)
         if not isinstance(identity, dict):
             raise RuntimeError("Invalid AEDT capture snapshot.")
-        env_pid = os.environ.get("PYAEDT_PROCESS_ID")
-        env_port = os.environ.get("PYAEDT_DESKTOP_PORT")
-        sess = identity.get("session") if isinstance(identity.get("session"), dict) else {}
-        cap_pid = sess.get("pid", identity.get("process_id"))
-        cap_port = sess.get("port", identity.get("port"))
-        if (
-            env_pid
-            and cap_pid is not None
-            and int(env_pid) != int(cap_pid)
-            or env_port
-            and cap_port is not None
-            and int(env_port) != int(cap_port)
-        ):
-            raise RuntimeError("The menu selection belongs to a different AEDT session.")
-        return identity
+        return _validate_snapshot_session(identity)
 
     if not all(
         os.environ.get(name)
@@ -494,7 +593,13 @@ def _desktop_identity(*, scope: str = "auto") -> dict[str, Any]:
         desktop.release_desktop(close_projects=False, close_on_exit=False)
 
 
-def _copy_windows_clipboard(text: str, *, html: str | None = None) -> bool:
+def _copy_windows_clipboard(
+    text: str,
+    *,
+    html: str | None = None,
+    max_retries: int = _WIN_CLIPBOARD_RETRIES,
+    retry_delay_s: float = _WIN_CLIPBOARD_RETRY_SLEEP_S,
+) -> bool:
     try:
         import ctypes
         from ctypes import wintypes
@@ -540,7 +645,15 @@ def _copy_windows_clipboard(text: str, *, html: str | None = None) -> bool:
             if cf_html:
                 hhtml = _alloc(_build_windows_cf_html(html))
 
-        if not user32.OpenClipboard(None):
+        opened = False
+        attempts = max(1, int(max_retries))
+        for attempt in range(attempts):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            if attempt + 1 < attempts:
+                time.sleep(retry_delay_s)
+        if not opened:
             kernel32.GlobalFree(hmem)
             if hhtml:
                 kernel32.GlobalFree(hhtml)
@@ -561,14 +674,15 @@ def _copy_windows_clipboard(text: str, *, html: str | None = None) -> bool:
         return False
 
 
-def _copy_text(text: str) -> None:
-    if os.name != "nt":
-        xclip = shutil.which("xclip")
-        if xclip and os.environ.get("DISPLAY"):
+def _copy_posix_clipboard(text: str, *, html: str | None = None) -> None:
+    payload_bytes = text.encode("utf-8")
+    if os.environ.get("WAYLAND_DISPLAY"):
+        wl_copy = shutil.which("wl-copy")
+        if wl_copy:
             try:
                 subprocess.run(
-                    [xclip, "-selection", "clipboard"],
-                    input=text.encode("utf-8"),
+                    [wl_copy],
+                    input=payload_bytes,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=3,
@@ -577,11 +691,46 @@ def _copy_text(text: str) -> None:
                 return
             except (OSError, subprocess.SubprocessError):
                 pass
-        # Fallback: X11 owns clipboard data in a live process; clipboard_owner holds it.
+    if os.environ.get("DISPLAY"):
+        xclip = shutil.which("xclip")
+        if xclip:
+            for cmd in (
+                [xclip, "-selection", "clipboard", "-t", "UTF8_STRING"],
+                [xclip, "-selection", "clipboard"],
+            ):
+                try:
+                    subprocess.run(
+                        cmd,
+                        input=payload_bytes,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=True,
+                    )
+                    return
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        xsel = shutil.which("xsel")
+        if xsel:
+            try:
+                subprocess.run(
+                    [xsel, "--clipboard", "--input"],
+                    input=payload_bytes,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=True,
+                )
+                return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # Fallback: X11 owns clipboard data in a live process; clipboard_owner holds
+        # both UTF-8 text and optional text/html targets.
         import select
 
+        envelope = json.dumps({"text": text, "html": html}, ensure_ascii=False)
         process = subprocess.Popen(
-            [sys.executable, "-m", "ansysem_agent_bridge.clipboard_owner"],
+            [sys.executable, "-m", "ansysem_agent_bridge.clipboard_owner", "--json"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -590,9 +739,9 @@ def _copy_text(text: str) -> None:
         )
         try:
             assert process.stdin is not None and process.stdout is not None
-            process.stdin.write(text)
+            process.stdin.write(envelope)
             process.stdin.close()
-            ready, _, _ = select.select([process.stdout], [], [], 10)
+            ready, _, _ = select.select([process.stdout], [], [], 3)
             if not ready or process.stdout.readline().strip() != "ready":
                 raise RuntimeError("The desktop clipboard did not accept the context")
         except Exception:
@@ -602,17 +751,28 @@ def _copy_text(text: str) -> None:
             if process.stdout is not None:
                 process.stdout.close()
         return
+    raise RuntimeError(
+        "No Linux desktop clipboard is available "
+        "(DISPLAY/WAYLAND_DISPLAY unset or clipboard tool failed)"
+    )
 
-    if _copy_windows_clipboard(text, html=build_copy_html(text)):
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _copy_text(text: str) -> None:
+    html = build_copy_html(text)
+    if not _is_windows():
+        _copy_posix_clipboard(text, html=html)
         return
-    import tkinter
 
-    root = tkinter.Tk()
-    root.withdraw()
-    root.clipboard_clear()
-    root.clipboard_append(text)
-    root.update()
-    root.destroy()
+    if _copy_windows_clipboard(text, html=html):
+        return
+    raise RuntimeError(
+        f"Failed to acquire Windows clipboard after {_WIN_CLIPBOARD_RETRIES} attempts; "
+        "another application may be locking it"
+    )
 
 
 def capture_context(
@@ -620,16 +780,23 @@ def capture_context(
     copy_to_clipboard: bool = True,
     scope: str = "auto",
     host_tag: str | None = None,
+    snapshot_file: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capture active AEDT selection/design/branch, save context-ref/v1, and copy link."""
     started = time.perf_counter()
-    identity = _desktop_identity(scope=scope)
+    identity = _desktop_identity(scope=scope, snapshot_file=snapshot_file)
     record = store_context(identity, host_tag=host_tag)
     stored = time.perf_counter()
     _COPY_STAGES["store_ms"] = round((stored - started) * 1000.0, 1)
     if copy_to_clipboard:
+        link = format_copy_link(record["id"], record["label"])
         try:
-            _copy_text(format_copy_link(record["id"], record["label"]))
+            _copy_text(link)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Saved context {record['uri']} to disk, but clipboard update failed ({exc}); "
+                "your clipboard may still contain previous content."
+            ) from exc
         finally:
             _COPY_STAGES["clipboard_ms"] = round((time.perf_counter() - stored) * 1000.0, 1)
     else:
@@ -705,13 +872,26 @@ def _prepare_button_process(action: str) -> None:
         os.execve(sys.executable, arguments, os.environ.copy())
 
 
-def main(action: str = "copy") -> dict[str, Any]:
+def main(
+    action: str = "copy",
+    *,
+    snapshot_file: str | Path | None = None,
+    bootstrapped: bool = False,
+    delete_snapshot: bool = False,
+) -> dict[str, Any]:
     _COPY_STAGES.clear()
+    if bootstrapped:
+        os.environ["ANSYSEM_CONTEXT_BOOTSTRAPPED"] = "1"
     try:
         _prepare_button_process(action)
         if action != "copy":
             raise ValueError(f"unsupported context action: {action}")
-        record = capture_context()
+        try:
+            record = capture_context(snapshot_file=snapshot_file)
+        finally:
+            if delete_snapshot and snapshot_file is not None:
+                with suppress(OSError):
+                    Path(snapshot_file).unlink(missing_ok=True)
     except BaseException as exc:
         _log_copy_outcome(exc)
         raise
@@ -720,5 +900,28 @@ def main(action: str = "copy") -> dict[str, Any]:
     return record
 
 
+def _cli_main(argv: list[str] | None = None) -> dict[str, Any]:
+    import argparse
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with suppress(Exception):
+                reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(prog="aedt_context_tool")
+    parser.add_argument("action", nargs="?", default="copy")
+    parser.add_argument("--snapshot-file", type=Path, default=None)
+    parser.add_argument("--bootstrapped", action="store_true")
+    parser.add_argument("--delete-snapshot", action="store_true")
+    args = parser.parse_args(argv)
+    return main(
+        args.action,
+        snapshot_file=args.snapshot_file,
+        bootstrapped=args.bootstrapped,
+        delete_snapshot=args.delete_snapshot,
+    )
+
+
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "copy")
+    _cli_main(sys.argv[1:])
