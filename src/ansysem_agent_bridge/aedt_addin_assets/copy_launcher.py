@@ -130,7 +130,7 @@ def run_copy_for_ai(desktop, bridge_python, scope):
         )
         source = os.path.join(base, "Lib", "native_selection.py")
         selection = {"__name__": "eda_agent_native_selection"}
-        with open(source) as stream:
+        with open(source, "rb") as stream:  # compile() decodes UTF-8 itself
             exec(compile(stream.read(), source, "exec"), selection)
         payload = json.dumps(selection["capture"](desktop, scope), ensure_ascii=True)
         capture_ms = _elapsed_ms(started)
