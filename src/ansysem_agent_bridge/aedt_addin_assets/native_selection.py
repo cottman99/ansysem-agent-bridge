@@ -5,6 +5,7 @@ and Python 2 compatible; persistence and clipboard handling stay in the Bridge.
 """
 
 import os
+import re
 import socket
 from datetime import datetime
 
@@ -34,7 +35,6 @@ def _to_text(value):
 
 
 _NON_SELECTION_EDITOR_TOKENS = (
-    "report",
     "xy plot",
     "polar plot",
     "smith chart",
@@ -43,6 +43,7 @@ _NON_SELECTION_EDITOR_TOKENS = (
     "radiation pattern",
     "eye diagram",
 )
+_REPORT_WORD_RE = re.compile(r"(?<![a-z])reports?(?![a-z])")
 
 
 def _names(values):
@@ -89,6 +90,12 @@ def _strip_tree_label(label):
     return text
 
 
+def _tree_label_exact(tree_label, candidate):
+    cleaned = _strip_tree_label(tree_label)
+    target = _to_text(candidate).strip()
+    return bool(cleaned and target and cleaned == target)
+
+
 def _tree_label_matches(tree_label, candidate):
     cleaned = _strip_tree_label(tree_label)
     target = _to_text(candidate).strip()
@@ -97,6 +104,22 @@ def _tree_label_matches(tree_label, candidate):
     if cleaned == target:
         return True
     return any(cleaned.startswith(target + sep) for sep in (" (", " :", " ["))
+
+
+def _match_best_candidate(label, named_candidates):
+    """Two-pass match: exact name across all candidates first, then longest decorated match."""
+    for cand, cand_name in named_candidates:
+        if _tree_label_exact(label, cand_name):
+            return cand
+    best_cand = None
+    best_len = -1
+    for cand, cand_name in named_candidates:
+        if _tree_label_matches(label, cand_name):
+            name_len = len(_to_text(cand_name).strip())
+            if name_len > best_len:
+                best_cand = cand
+                best_len = name_len
+    return best_cand
 
 
 def _probe_uia_context(pid):
@@ -190,28 +213,31 @@ def _clean_design_name(design):
 
 
 def _resolve_tree_project_and_design(odesktop, project, design, scope, uia_info):
-    """Prevent inactive project/design right-click traps using the UIA tree chain."""
-    if not uia_info or scope in ("auto", "canvas"):
+    """Prevent inactive project/design traps using the UIA tree chain."""
+    if not uia_info or scope == "canvas":
         return project, design
     chain = [_to_text(x).strip() for x in (uia_info.get("tree_chain") or []) if x]
     if not chain:
         return project, design
+    if scope == "auto" and _to_text(uia_info.get("focused_type")) != "ControlType.TreeItem":
+        return project, design
 
     # Match clicked project against open projects without mutating AEDT active state.
+    orig_project = project
     open_projs = _open_projects(odesktop, project)
+    named_projs = []
+    for cand in open_projs:
+        try:
+            named_projs.append((cand, _to_text(cand.GetName())))
+        except Exception:
+            continue
     matched_proj = None
     proj_idx = -1
     for idx, label in enumerate(chain):
-        for cand in open_projs:
-            try:
-                cand_name = _to_text(cand.GetName())
-            except Exception:
-                continue
-            if _tree_label_matches(label, cand_name):
-                matched_proj = cand
-                proj_idx = idx
-                break
-        if matched_proj is not None:
+        cand = _match_best_candidate(label, named_projs)
+        if cand is not None:
+            matched_proj = cand
+            proj_idx = idx
             break
     if matched_proj is not None:
         project = matched_proj
@@ -259,23 +285,24 @@ def _resolve_tree_project_and_design(odesktop, project, design, scope, uia_info)
         return project, design
 
     # Match clicked design against designs in the resolved project (read-only).
+    same_project = matched_proj is None or matched_proj is orig_project
     try:
         proj_active_design = project.GetActiveDesign()
     except Exception:
-        proj_active_design = design
+        proj_active_design = design if same_project else None
     designs = _project_designs(project, proj_active_design)
+    named_designs = []
+    for cand in designs:
+        try:
+            named_designs.append((cand, _clean_design_name(cand)))
+        except Exception:
+            continue
     search_slice = chain[proj_idx + 1 :] if proj_idx >= 0 else chain
     matched_design = None
     for label in search_slice:
-        for cand in designs:
-            try:
-                cand_name = _clean_design_name(cand)
-            except Exception:
-                continue
-            if _tree_label_matches(label, cand_name):
-                matched_design = cand
-                break
-        if matched_design is not None:
+        cand = _match_best_candidate(label, named_designs)
+        if cand is not None:
+            matched_design = cand
             break
     if matched_design is not None:
         return project, matched_design
@@ -332,25 +359,38 @@ def _match_clicked_branch_item(branch, depth, choices, uia_info, base_depth):
     tail = chain[branch_idx + 1 :]
     if not tail:
         return None
-    matches = []
+    exact_matches = []
+    decorated_matches = []
     for item in choices:
         rel_segments = item["path"][base_depth:]
         if len(rel_segments) != len(tail):
             continue
-        if all(_tree_label_matches(tail[i], rel_segments[i]) for i in range(len(tail))):
-            matches.append(rel_segments)
-    if len(matches) == 1:
-        return matches[0]
-    if not matches and len(tail) >= 1:
+        if all(_tree_label_exact(tail[i], rel_segments[i]) for i in range(len(tail))):
+            exact_matches.append(rel_segments)
+        elif all(_tree_label_matches(tail[i], rel_segments[i]) for i in range(len(tail))):
+            decorated_matches.append(rel_segments)
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if not exact_matches and len(decorated_matches) == 1:
+        return decorated_matches[0]
+    if not exact_matches and not decorated_matches and len(tail) >= 1:
         # Fallback: some AEDT tree items collapse intermediate labels; match leaf uniquely.
         leaf = tail[-1]
-        leaf_matches = [
+        exact_leaf = [
             item["path"][base_depth:]
             for item in choices
-            if item["path"][base_depth:] and _tree_label_matches(leaf, item["path"][-1])
+            if item["path"][base_depth:] and _tree_label_exact(leaf, item["path"][-1])
         ]
-        if len(leaf_matches) == 1:
-            return leaf_matches[0]
+        if len(exact_leaf) == 1:
+            return exact_leaf[0]
+        if not exact_leaf:
+            leaf_matches = [
+                item["path"][base_depth:]
+                for item in choices
+                if item["path"][base_depth:] and _tree_label_matches(leaf, item["path"][-1])
+            ]
+            if len(leaf_matches) == 1:
+                return leaf_matches[0]
     return None
 
 
@@ -358,10 +398,34 @@ def _is_non_selection_editor(name):
     lowered = _to_text(name).strip().lower()
     if not lowered:
         return False
+    if _REPORT_WORD_RE.search(lowered):
+        return True
     return any(tok in lowered for tok in _NON_SELECTION_EDITOR_TOKENS)
 
 
-def _detect_non_canvas_focus(design, uia_info):
+def _is_top_level_aedt_window(name, ctype, is_root_ancestor=False):
+    lowered = _to_text(name).strip().lower()
+    if "ansys electronics desktop" in lowered:
+        return True
+    return bool(is_root_ancestor and ctype == "ControlType.Window")
+
+
+def _strip_owner_prefix(title, project_name, design_name):
+    """Strip leading `<project> - <design> - ` MDI title prefixes before editor checks."""
+    text = _to_text(title).strip()
+    if " - " not in text:
+        return text
+    segments = [seg.strip() for seg in text.split(" - ") if seg.strip()]
+    owners = [o for o in (project_name, design_name) if o]
+    while len(segments) > 1 and owners:
+        if any(_tree_label_matches(segments[0], owner) for owner in owners):
+            segments.pop(0)
+        else:
+            break
+    return " - ".join(segments)
+
+
+def _detect_non_canvas_focus(design, uia_info, project_name=None):
     """Detect when focus is on the Project Manager tree or a Report/Plot window."""
     if not uia_info:
         return None, None
@@ -375,27 +439,43 @@ def _detect_non_canvas_focus(design, uia_info):
     if results_node is not None:
         report_names = _safe_child_names(results_node)
 
+    design_name = _clean_design_name(design)
     candidates = []
     focused_name = _to_text(uia_info.get("focused_name")).strip()
-    if focused_name:
+    if focused_name and not _is_top_level_aedt_window(focused_name, focused_type, False):
         candidates.append((focused_name, focused_type))
-    for anc in uia_info.get("ancestors") or []:
+    ancestors = uia_info.get("ancestors") or []
+    for idx in range(len(ancestors) - 1, -1, -1):
+        anc = ancestors[idx]
         aname = _to_text(anc.get("name")).strip()
         atype = _to_text(anc.get("type"))
-        if aname and atype in (
+        if not aname:
+            continue
+        is_root = idx == 0 and len(ancestors) > 1
+        if _is_top_level_aedt_window(aname, atype, is_root):
+            continue
+        if atype in (
             "ControlType.Document",
             "ControlType.Pane",
             "ControlType.TabItem",
             "ControlType.Window",
         ):
             candidates.append((aname, atype))
+            if atype in ("ControlType.Document", "ControlType.Window"):
+                break
 
     for cname, _ in candidates:
+        effective = _strip_owner_prefix(cname, project_name, design_name)
+        last_seg = cname.rsplit(" - ", 1)[-1].strip() if " - " in cname else cname
         for rname in report_names:
-            if _tree_label_matches(cname, rname):
+            if (
+                _tree_label_matches(cname, rname)
+                or _tree_label_matches(effective, rname)
+                or _tree_label_matches(last_seg, rname)
+            ):
                 return "report", rname
-        if _is_non_selection_editor(cname):
-            return "report", cname
+        if _is_non_selection_editor(effective):
+            return "report", effective
     return None, None
 
 
@@ -493,6 +573,14 @@ def capture(odesktop, scope="auto", _uia_probe=None):
         "branch_items": [],
     }
     path = [project_name]
+    if (
+        scope == "auto"
+        and design is None
+        and uia_info
+        and _to_text(uia_info.get("focused_type")) == "ControlType.TreeItem"
+        and (uia_info.get("tree_chain") or [])
+    ):
+        scope = "project"
     if scope == "project" or scope.startswith("definitions"):
         identity["design"] = None
         identity["designs"] = [_clean_design_name(d) for d in _project_designs(project)]
@@ -507,7 +595,9 @@ def capture(odesktop, scope="auto", _uia_probe=None):
         # Never call design.SetActiveEditor(...) during read-only Copy for AI:
         # mutating the active editor hijacks Report/Plot/Tree views.
         non_canvas_source, non_canvas_name = (
-            _detect_non_canvas_focus(design, uia_info) if scope == "auto" else (None, None)
+            _detect_non_canvas_focus(design, uia_info, project_name=project_name)
+            if scope == "auto"
+            else (None, None)
         )
         if non_canvas_source is not None:
             if non_canvas_name:

@@ -12,6 +12,7 @@ from typing import Any
 
 from . import __version__
 from .config import agent_home, load_config, remove_profile, upsert_instance, upsert_profile
+from .config import avoid_home_cwd_for_pyaedt as _avoid_home_cwd_for_pyaedt
 from .discovery import _instance_id, discover_installations, select_installation
 from .docs_backend import docs_status, get_doc, query_docs
 from .profiles import ensure_profile_process, parse_assignment, profile_status
@@ -273,23 +274,32 @@ def build_parser() -> argparse.ArgumentParser:
 
 def dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "context-addin":
+        personal_lib = (
+            args.personal_lib.expanduser().resolve()
+            if getattr(args, "personal_lib", None)
+            else None
+        )
+        aedt_root = (
+            args.aedt_root.expanduser().resolve() if getattr(args, "aedt_root", None) else None
+        )
+        _avoid_home_cwd_for_pyaedt()
         from .context_addin import install, refresh, status, uninstall
 
         if args.context_addin_command == "install":
             return install(
-                args.personal_lib,
+                personal_lib,
                 version=args.version,
                 port=args.port,
                 process_id=args.process_id,
                 profile_id=args.profile,
-                aedt_root=args.aedt_root,
+                aedt_root=aedt_root,
             )
         if args.context_addin_command == "status":
-            return status(args.personal_lib)
+            return status(personal_lib)
         if args.context_addin_command == "refresh":
             return refresh(version=args.version, port=args.port, process_id=args.process_id)
         return uninstall(
-            args.personal_lib,
+            personal_lib,
             version=args.version,
             port=args.port,
             process_id=args.process_id,
@@ -306,10 +316,17 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
             serve,
         )
 
-        jobs_path = args.jobs or default_jobs_path()
-        ledger_path = getattr(args, "ledger", None) or default_ledger_path()
+        jobs_path = (args.jobs or default_jobs_path()).expanduser().resolve()
+        raw_ledger = getattr(args, "ledger", None) or default_ledger_path()
+        ledger_path = raw_ledger.expanduser().resolve()
+        request_path = (
+            args.request.expanduser().resolve() if getattr(args, "request", None) else None
+        )
+        if args.runtime_command in {"serve", "worker", "execute"}:
+            _avoid_home_cwd_for_pyaedt()
         if args.runtime_command == "execute":
-            envelope = RequestV2.from_dict(json.loads(args.request.read_text(encoding="utf-8")))
+            assert request_path is not None
+            envelope = RequestV2.from_dict(json.loads(request_path.read_text(encoding="utf-8")))
             service = DurableAnsysService(jobs_path, ledger_path, profile_id=args.profile)
             return service.handle(envelope).to_dict()
         if args.runtime_command == "serve":
@@ -337,23 +354,26 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     if args.command == "doctor":
+        personal_lib = args.personal_lib.expanduser().resolve() if args.personal_lib else None
+        aedt_root = args.aedt_root.expanduser().resolve() if args.aedt_root else None
+        _avoid_home_cwd_for_pyaedt()
         if args.repair:
             from .context_addin import install, reconcile_configured
 
             if (
-                args.personal_lib
-                or args.aedt_root
+                personal_lib
+                or aedt_root
                 or args.port
                 or args.process_id
                 or not load_config().get("context_addins")
             ):
                 install(
-                    args.personal_lib,
+                    personal_lib,
                     version=args.version,
                     port=args.port,
                     process_id=args.process_id,
                     profile_id=args.profile,
-                    aedt_root=args.aedt_root,
+                    aedt_root=aedt_root,
                 )
             else:
                 reconcile_configured(args.profile)

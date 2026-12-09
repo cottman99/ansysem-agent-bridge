@@ -34,6 +34,7 @@ from .aedt_context_tool import (
     normalize_context_id,
 )
 from .config import agent_home
+from .config import avoid_home_cwd_for_pyaedt as _avoid_home_cwd_for_pyaedt
 from .discovery import discover_installations, select_installation
 from .docs_backend import docs_status, get_doc, query_docs
 from .docs_ingest import _pid_is_alive, discover_docs_root
@@ -722,8 +723,16 @@ class AnsysBridgeAdapter:
                     merged.setdefault(
                         "branch_item_unresolved", record.get("branch_item_unresolved")
                     )
-                if not merged.get("session") and isinstance(record.get("session"), dict):
-                    merged["session"] = dict(record["session"])
+                if isinstance(record.get("session"), dict):
+                    if not merged.get("session"):
+                        merged["session"] = dict(record["session"])
+                    elif isinstance(merged.get("session"), dict) and record["session"].get(
+                        "project_name"
+                    ):
+                        merged["session"] = dict(merged["session"])
+                        merged["session"].setdefault(
+                            "project_name", record["session"]["project_name"]
+                        )
         return merged
 
     @staticmethod
@@ -765,12 +774,15 @@ class AnsysBridgeAdapter:
         port = int(raw_port) if (raw_port is not None and int(raw_port) > 0) else None
         display = session.get("display", target.get("display"))
         transport = session.get("transport", target.get("transport"))
+        raw_project_name = session.get("project_name", target.get("project_name"))
+        project_name = str(raw_project_name).strip() if raw_project_name else None
         return {
             "pid": int(pid) if pid is not None else None,
             "port": port,
             "transport": str(transport) if transport in {"grpc", "com"} else None,
             "display": str(display) if display else None,
             "session_id": session.get("session_id"),
+            "project_name": project_name,
         }
 
     # --- Manifest cache & patch store (always under agent_home()) ---
@@ -1042,11 +1054,13 @@ else:
             desktop = _attach_com(ver, pid)
 
 class _InspectApi:
-    def __init__(self, app, desktop, pyaedt, reason=None):
+    def __init__(self, app, desktop, pyaedt, oproj=None, reason=None):
         self.app = app
         self.desktop = desktop
         self.pyaedt = pyaedt
         self.odesktop = desktop.odesktop
+        self.oproj = oproj
+        self.oproject = oproj
         self._reason = reason
     def __getattr__(self, name):
         if self.app is not None and hasattr(self.app, name):
@@ -1054,7 +1068,7 @@ class _InspectApi:
         extra = f" ({self._reason})" if self._reason else ""
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'{extra}")
     def __dir__(self):
-        names = {"app", "desktop", "pyaedt", "odesktop"}
+        names = {"app", "desktop", "pyaedt", "odesktop", "oproj", "oproject"}
         if self.app is not None:
             names.update(dir(self.app))
         return sorted(names)
@@ -1086,7 +1100,16 @@ try:
     want_ws = str(req.get("workspace") or "").strip()
     if not proj_name and want_ws.lower().endswith(".aedt"):
         proj_name = Path(want_ws).stem
-    if proj_name and proj_name not in open_projs and action in {"inspect", "live_patch"}:
+    if not proj_name:
+        sess_proj = str(req.get("session_project_name") or "").strip()
+        if sess_proj:
+            proj_name = sess_proj
+    if proj_name and proj_name not in open_projs and action in {
+        "inspect",
+        "live_patch",
+        "manifest",
+        "rollback",
+    }:
         raise RuntimeError(
             f"Project {proj_name!r} is not open in live AEDT (open projects: {open_projs}). "
             "To inspect completed copy_solve outputs, read the promoted artifact_root files "
@@ -1110,7 +1133,8 @@ try:
         and req_scope in {"project", "branch"}
     ):
         design_name = ""
-    if proj_name and not design_name and req_scope != "project":
+    is_project_scoped = bool(proj_name) and not design_name and req_scope in {"project", "branch"}
+    if proj_name and not design_name and not is_project_scoped:
         design_name = designs[0] if designs else ""
     app = None
     attach_reason = None
@@ -1121,13 +1145,32 @@ try:
             attach_reason = f"Failed to attach PyAEDT to {proj_name}:{design_name}: {exc}"
             if action in {"inspect", "live_patch"}:
                 raise RuntimeError(attach_reason) from exc
-    elif req_scope == "project" and proj_name:
-        attach_reason = f"Project-scoped context for {proj_name!r}; use api.desktop / api.odesktop"
+    elif is_project_scoped:
+        attach_reason = (
+            f"Project-scoped context for {proj_name!r}; "
+            "use api.oproj / api.desktop / api.odesktop"
+        )
     elif action in {"inspect", "live_patch"}:
         raise RuntimeError(
             f"Could not resolve open AEDT project/design "
             f"(open projects: {open_projs}, design_or_cellview: {cv!r})."
         )
+    oproj = getattr(app, "oproject", None) if app is not None else None
+    if oproj is None and proj_name:
+        with contextlib.suppress(Exception):
+            odesktop = desktop.odesktop
+            if hasattr(odesktop, "GetProjects"):
+                for cand in list(odesktop.GetProjects() or []):
+                    with contextlib.suppress(Exception):
+                        if str(cand.GetName()) == proj_name:
+                            oproj = cand
+                            break
+            if oproj is None and hasattr(odesktop, "GetActiveProject"):
+                active_p = odesktop.GetActiveProject()
+                if active_p is not None and str(active_p.GetName()) == proj_name:
+                    oproj = active_p
+            if oproj is None and hasattr(odesktop, "SetActiveProject"):
+                oproj = odesktop.SetActiveProject(proj_name)
     if action == "rollback":
         rb_mode = req.get("rollback_mode")
         if rb_mode == "aedt_undo":
@@ -1295,12 +1338,15 @@ try:
                 raise RuntimeError(f"Failed to duplicate AEDT design as {branch_name!r}")
             design_name = branch_name
             app = ansys.aedt.core.get_pyaedt_app(proj_name, branch_name)
-        api = _InspectApi(app=app, desktop=desktop, pyaedt=ansys.aedt.core, reason=attach_reason)
+        api = _InspectApi(
+            app=app, desktop=desktop, pyaedt=ansys.aedt.core, oproj=oproj, reason=attach_reason
+        )
         src_cv = f"{proj_name}:{source_design}" if proj_name and source_design else cv
         ctx = {
             "workspace": req.get("workspace"),
             "workspace_or_project": req.get("workspace"),
-            "design_or_cellview": design_name or cv,
+            "project": proj_name,
+            "design_or_cellview": "" if is_project_scoped else (design_name or cv),
             "cellview": f"{proj_name}:{design_name}" if proj_name and design_name else cv,
             "source_cellview": src_cv,
             "selection": req.get("selection") or [],
@@ -1360,6 +1406,7 @@ finally:
             "session_pid": session_coords["pid"],
             "session_port": session_coords["port"],
             "session_transport": session_coords.get("transport"),
+            "session_project_name": session_coords.get("project_name"),
             **req_payload,
         }
         with tempfile.TemporaryDirectory(prefix="aedt-live-") as tmpdir:
@@ -1448,7 +1495,7 @@ finally:
             coords = self._extract_session_coords(target, request.payload)
             cache_key = (
                 f"{coords.get('display') or ''}|{coords.get('pid') or ''}|"
-                f"{coords.get('port') or ''}|{ws or ''}|{cv}"
+                f"{coords.get('port') or ''}|{ws or ''}|{coords.get('project_name') or ''}|{cv}"
             )
             manifest = self._read_manifest_cache(cache_key)
             if manifest is None:
@@ -1459,6 +1506,7 @@ finally:
                             "action": "manifest",
                             "workspace": ws,
                             "cellview": cv,
+                            "scope": target.get("scope"),
                         },
                         wait_sec=min(int(request.timeout_seconds or 30), 30),
                     )
@@ -1738,6 +1786,11 @@ finally:
                 "pid": live_sess.get("pid") or coords.get("pid"),
                 "port": live_sess.get("port") or coords.get("port"),
                 "display": coords.get("display"),
+                **(
+                    {"project_name": out.get("project") or coords.get("project_name")}
+                    if (out.get("project") or coords.get("project_name"))
+                    else {}
+                ),
             },
             "eda_version": live_sess.get("version") or target.get("eda_version"),
         }
@@ -2219,13 +2272,16 @@ def serve(
     profile_id: str | None = None,
 ) -> None:
     """Serve Protocol v2 JSON-lines over stdio, upgrading configured add-ins first."""
+    resolved_jobs = Path(jobs_path).expanduser().resolve()
+    resolved_ledger = Path(ledger_path).expanduser().resolve()
+    _avoid_home_cwd_for_pyaedt()
     from .context_addin import reconcile_configured
 
     try:
         reconcile_configured(profile_id)
     except (OSError, RuntimeError, ValueError, ImportError) as exc:
         print(f"Context Add-in needs repair: {exc}", file=sys.stderr)
-    service = DurableAnsysService(jobs_path, ledger_path, profile_id=profile_id)
+    service = DurableAnsysService(resolved_jobs, resolved_ledger, profile_id=profile_id)
     try:
         serve_json_lines_v2(input_stream, output_stream, service)
     finally:
@@ -2235,8 +2291,10 @@ def serve(
 def run_worker(jobs_path: str | Path, ledger_path: str | Path, job_id: str) -> ResponseV2:
     """Execute one queued detached copy_solve job and write its terminal status."""
     del ledger_path
+    resolved_jobs = Path(jobs_path).expanduser().resolve()
+    _avoid_home_cwd_for_pyaedt()
     started = time.monotonic()
-    store = V2JobStore(jobs_path)
+    store = V2JobStore(resolved_jobs)
     job = store.get(job_id)
     if job["status"] != "queued":
         raise ValueError(f"Job {job_id} is not runnable from status {job['status']}")
