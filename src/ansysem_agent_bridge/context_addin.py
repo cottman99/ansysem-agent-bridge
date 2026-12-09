@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import avoid_home_cwd_for_pyaedt as _avoid_home_cwd_for_pyaedt
+
 PANEL = "Panel_PyAEDT_Installer"
 LEGACY_PANEL = "Panel_EDA_Agent"
 LEGACY_SHARED_PANEL = "Panel_PyAEDT_Extensions"
@@ -138,6 +140,7 @@ def _remember(root: Path, profile_id: str | None) -> None:
 
 
 def _connect_desktop(*, version: str, port: int, process_id: int):
+    _avoid_home_cwd_for_pyaedt()
     import ansys.aedt.core
 
     return ansys.aedt.core.Desktop(
@@ -199,49 +202,102 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "    except Exception:\n"
         "        pass\n"
         "\n"
+        "def _quote_dotnet_args(args):\n"
+        "    parts = []\n"
+        "    for arg in args:\n"
+        "        need_quote = (not arg) or (' ' in arg) or ('\\t' in arg) or ('\"' in arg)\n"
+        "        if not need_quote:\n"
+        "            parts.append(arg)\n"
+        "            continue\n"
+        "        buf = ['\"']\n"
+        "        bs = 0\n"
+        "        for ch in arg:\n"
+        "            if ch == '\\\\':\n"
+        "                bs += 1\n"
+        "            elif ch == '\"':\n"
+        "                buf.append('\\\\' * (bs * 2 + 1))\n"
+        "                buf.append('\"')\n"
+        "                bs = 0\n"
+        "            else:\n"
+        "                if bs:\n"
+        "                    buf.append('\\\\' * bs)\n"
+        "                    bs = 0\n"
+        "                buf.append(ch)\n"
+        "        if bs:\n"
+        "            buf.append('\\\\' * (bs * 2))\n"
+        "        buf.append('\"')\n"
+        "        parts.append(''.join(buf))\n"
+        "    return ' '.join(parts)\n"
+        "\n"
         "def _run_child_dotnet(cmd):\n"
-        "    import subprocess\n"
         "    from System.Diagnostics import Process, ProcessStartInfo\n"
         "    from System.Text import Encoding\n"
-        "    psi = ProcessStartInfo(cmd[0], subprocess.list2cmdline(cmd[1:]))\n"
+        "    psi = ProcessStartInfo(cmd[0], _quote_dotnet_args(cmd[1:]))\n"
         "    psi.UseShellExecute = False\n"
         "    psi.CreateNoWindow = True\n"
         "    psi.RedirectStandardOutput = True\n"
         "    psi.RedirectStandardError = True\n"
         "    psi.StandardOutputEncoding = Encoding.UTF8\n"
         "    psi.StandardErrorEncoding = Encoding.UTF8\n"
+        "    if os.name == 'posix':\n"
+        "        psi.WorkingDirectory = tempfile.gettempdir()\n"
+        "        try:\n"
+        "            psi.EnvironmentVariables['ANSYSEM_CONTEXT_BOOTSTRAPPED'] = '1'\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        for key in ('LD_LIBRARY_PATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'TKPATH'):\n"
+        "            try:\n"
+        "                if psi.EnvironmentVariables.ContainsKey(key):\n"
+        "                    psi.EnvironmentVariables.Remove(key)\n"
+        "            except Exception:\n"
+        "                pass\n"
         "    out_lines = []\n"
         "    err_lines = []\n"
         "    proc = Process()\n"
         "    proc.StartInfo = psi\n"
         "    def _on_out(_sender, ev):\n"
-        "        if ev.Data is not None:\n"
-        "            out_lines.append(ev.Data)\n"
-        "    def _on_err(_sender, ev):\n"
-        "        if ev.Data is not None:\n"
-        "            err_lines.append(ev.Data)\n"
-        "    proc.OutputDataReceived += _on_out\n"
-        "    proc.ErrorDataReceived += _on_err\n"
-        "    proc.Start()\n"
-        "    proc.BeginOutputReadLine()\n"
-        "    proc.BeginErrorReadLine()\n"
-        "    if not proc.WaitForExit(int(_WAIT_TIMEOUT_SEC * 1000)):\n"
         "        try:\n"
-        "            proc.Kill()\n"
+        "            if ev.Data is not None:\n"
+        "                out_lines.append(ev.Data)\n"
         "        except Exception:\n"
         "            pass\n"
-        "        return None, '', ''\n"
-        "    proc.WaitForExit()\n"
-        "    return int(proc.ExitCode), '\\n'.join(out_lines).strip(), '\\n'.join(err_lines).strip()\n"
+        "    def _on_err(_sender, ev):\n"
+        "        try:\n"
+        "            if ev.Data is not None:\n"
+        "                err_lines.append(ev.Data)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    proc.OutputDataReceived += _on_out\n"
+        "    proc.ErrorDataReceived += _on_err\n"
+        "    try:\n"
+        "        proc.Start()\n"
+        "        proc.BeginOutputReadLine()\n"
+        "        proc.BeginErrorReadLine()\n"
+        "        if not proc.WaitForExit(int(_WAIT_TIMEOUT_SEC * 1000)):\n"
+        "            try:\n"
+        "                proc.Kill()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            try:\n"
+        "                proc.WaitForExit(1000)\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            return None, '', ''\n"
+        "        proc.WaitForExit()\n"
+        "        return int(proc.ExitCode), '\\n'.join(out_lines).strip(), '\\n'.join(err_lines).strip()\n"
+        "    finally:\n"
+        "        try:\n"
+        "            proc.Dispose()\n"
+        "        except Exception:\n"
+        "            pass\n"
         "\n"
         "def _run_child_subprocess(cmd):\n"
-        "    if os.name == 'posix':\n"
-        "        import subprocessdotnet as subprocess\n"
-        "    else:\n"
-        "        import subprocess\n"
-        "    out_fd, out_path = tempfile.mkstemp(prefix='eda-aedt-out-', suffix='.txt')\n"
-        "    err_fd, err_path = tempfile.mkstemp(prefix='eda-aedt-err-', suffix='.txt')\n"
+        "    import subprocess\n"
+        "    out_path = None\n"
+        "    err_path = None\n"
         "    try:\n"
+        "        out_fd, out_path = tempfile.mkstemp(prefix='eda-aedt-out-', suffix='.txt')\n"
+        "        err_fd, err_path = tempfile.mkstemp(prefix='eda-aedt-err-', suffix='.txt')\n"
         "        kwargs = {}\n"
         "        if os.name == 'posix':\n"
         "            env = dict(os.environ)\n"
@@ -249,11 +305,16 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "            for key in ('LD_LIBRARY_PATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'TKPATH'):\n"
         "                env.pop(key, None)\n"
         "            kwargs['env'] = env\n"
+        "            kwargs['cwd'] = tempfile.gettempdir()\n"
         "        elif os.name == 'nt' and sys.platform != 'cli':\n"
         "            kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)\n"
-        "        out_fh = os.fdopen(out_fd, 'wb')\n"
-        "        err_fh = os.fdopen(err_fd, 'wb')\n"
+        "        out_fh = None\n"
+        "        err_fh = None\n"
         "        try:\n"
+        "            out_fh = os.fdopen(out_fd, 'wb')\n"
+        "            out_fd = None\n"
+        "            err_fh = os.fdopen(err_fd, 'wb')\n"
+        "            err_fd = None\n"
         "            kwargs['stdout'] = out_fh\n"
         "            kwargs['stderr'] = err_fh\n"
         "            proc = subprocess.Popen(cmd, **kwargs)\n"
@@ -267,16 +328,39 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "                    proc.terminate()\n"
         "                except Exception:\n"
         "                    pass\n"
+        "                kill_deadline = time.time() + 0.5\n"
+        "                while proc.poll() is None and time.time() < kill_deadline:\n"
+        "                    time.sleep(0.02)\n"
+        "                if proc.poll() is None:\n"
+        "                    try:\n"
+        "                        proc.kill()\n"
+        "                    except Exception:\n"
+        "                        pass\n"
+        "                    reap_deadline = time.time() + 0.5\n"
+        "                    while proc.poll() is None and time.time() < reap_deadline:\n"
+        "                        time.sleep(0.02)\n"
         "                return None, '', ''\n"
         "        finally:\n"
-        "            try:\n"
-        "                out_fh.close()\n"
-        "            except Exception:\n"
-        "                pass\n"
-        "            try:\n"
-        "                err_fh.close()\n"
-        "            except Exception:\n"
-        "                pass\n"
+        "            if out_fh is not None:\n"
+        "                try:\n"
+        "                    out_fh.close()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            elif out_fd is not None:\n"
+        "                try:\n"
+        "                    os.close(out_fd)\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            if err_fh is not None:\n"
+        "                try:\n"
+        "                    err_fh.close()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            elif err_fd is not None:\n"
+        "                try:\n"
+        "                    os.close(err_fd)\n"
+        "                except Exception:\n"
+        "                    pass\n"
         "        return rc, _read_text(out_path), _read_text(err_path)\n"
         "    finally:\n"
         "        _remove_quiet(out_path)\n"
@@ -298,8 +382,16 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "            payload = json.dumps(identity, ensure_ascii=True).encode('utf-8')\n"
         "            fd, snap_path = tempfile.mkstemp(prefix='eda-aedt-ctx-', suffix='.json')\n"
         "            owns_snap = True\n"
-        "            with os.fdopen(fd, 'wb') as out_fh:\n"
-        "                out_fh.write(payload)\n"
+        "            try:\n"
+        "                with os.fdopen(fd, 'wb') as out_fh:\n"
+        "                    fd = None\n"
+        "                    out_fh.write(payload)\n"
+        "            finally:\n"
+        "                if fd is not None:\n"
+        "                    try:\n"
+        "                        os.close(fd)\n"
+        "                    except Exception:\n"
+        "                        pass\n"
         "        cmd = [\n"
         "            _BRIDGE_PYTHON,\n"
         "            '-m',\n"
@@ -309,7 +401,7 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "            '--snapshot-file',\n"
         "            snap_path,\n"
         "        ]\n"
-        "        if os.name == 'nt' and sys.platform == 'cli':\n"
+        "        if sys.platform == 'cli':\n"
         "            rc, stdout_text, stderr_text = _run_child_dotnet(cmd)\n"
         "        else:\n"
         "            rc, stdout_text, stderr_text = _run_child_subprocess(cmd)\n"
@@ -346,6 +438,7 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
 
 
 def _pyaedt_icon() -> Path:
+    _avoid_home_cwd_for_pyaedt()
     import ansys.aedt.core.extensions
 
     icon = Path(ansys.aedt.core.extensions.__file__).parent / "images" / "large" / "pyansys.png"
@@ -391,6 +484,9 @@ def install(
         value is not None for value in live_args
     ):
         raise ValueError("version, port, and process_id must be provided together")
+    resolved_personal_lib = Path(personal_lib).expanduser().resolve() if personal_lib else None
+    resolved_aedt_root = Path(aedt_root).expanduser().resolve() if aedt_root is not None else None
+    _avoid_home_cwd_for_pyaedt()
     try:
         from ansys.aedt.core.extensions.customize_automation_tab import add_script_to_menu
     except ImportError as exc:
@@ -400,13 +496,13 @@ def install(
         desktop = _connect_desktop(version=str(version), port=int(port), process_id=int(process_id))
     try:
         root = (
-            Path(personal_lib).expanduser().resolve()
-            if personal_lib
+            resolved_personal_lib
+            if resolved_personal_lib is not None
             else _live_personal_lib(desktop)
             if desktop
             else _configured_personal_lib(profile_id)
         )
-        if desktop and personal_lib and root != _live_personal_lib(desktop):
+        if desktop and resolved_personal_lib is not None and root != _live_personal_lib(desktop):
             raise ValueError(
                 f"Explicit PersonalLib {root} does not match live AEDT PersonalLib "
                 f"{_live_personal_lib(desktop)}"
@@ -458,7 +554,7 @@ def install(
             desktop=desktop,
             registration=previous_manifest.get("right_click"),
             backup=backup,
-            aedt_root=aedt_root,
+            aedt_root=resolved_aedt_root,
         )
         pruned = _prune_stale_artifacts(project)
         if desktop:

@@ -2,9 +2,45 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def avoid_home_cwd_for_pyaedt() -> bool:
+    """Move off $HOME on POSIX before importing PyAEDT to avoid pkgutil.iter_modules hangs."""
+    if _is_windows():
+        return False
+    try:
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        return False
+    moved = False
+    try:
+        if Path.cwd().resolve() == home:
+            os.chdir(tempfile.gettempdir())
+            moved = True
+    except OSError:
+        pass
+    cleaned_path: list[str] = []
+    removed_sys_path = False
+    for entry in sys.path:
+        if entry:
+            try:
+                if Path(entry).resolve() == home:
+                    removed_sys_path = True
+                    continue
+            except OSError:
+                pass
+        cleaned_path.append(entry)
+    if removed_sys_path:
+        sys.path[:] = cleaned_path
+    return moved or removed_sys_path
 
 
 def agent_home(*, ensure: bool = False) -> Path:

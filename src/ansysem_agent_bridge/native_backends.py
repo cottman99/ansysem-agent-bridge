@@ -9,6 +9,8 @@ from typing import Any
 
 from eda_bridge_runtime.errors import ExecutionError
 
+from .config import avoid_home_cwd_for_pyaedt
+
 
 @dataclass(frozen=True)
 class Backend:
@@ -23,6 +25,8 @@ class Backend:
 
             return Edb(str(path), version=str(selectors["version"]), grpc=True)
 
+        path = Path(path).expanduser().resolve()
+        avoid_home_cwd_for_pyaedt()
         import ansys.aedt.core
 
         live = mode == "live"
