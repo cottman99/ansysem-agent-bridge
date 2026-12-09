@@ -2,9 +2,10 @@
 
 ## Single-Action `Copy for AI` Workflow
 
-1. **Canvas objects / sub-objects (`Face`, `Edge`, `Vertex`, `CS`)**: select them in the 3D Modeler, Layout, or Schematic canvas and click **`Copy for AI`** on the **Automation** tab (AEDT XML right-click menus apply to the Project Manager tree, not the graphics canvas; read-only capture never switches your active editor).
+1. **Canvas objects / sub-objects (`Face`, `Edge`, `Vertex`, `CS`)**: select them in the 3D Modeler, Layout, or Schematic canvas and use **`EDA Agent → Copy for AI`** on the HFSS 3D Modeler menu bar, press **`Ctrl+Shift+C`**, or click **`Copy for AI`** on the **Automation** tab (AEDT exposes no API for the graphics-canvas right-click menu; read-only capture never switches your active editor).
 2. **Project Manager tree nodes**: right-click a project, design, or tree branch/item (HFSS, HFSS 3D Layout, Circuit, Maxwell, Q3D, Icepak) and click **`Copy for AI`**.
-   - Runs IronPython-first in **~15–50 ms** with zero cold `ansys.aedt.core` import, stat-only revision binding, UTF-8 temp-file snapshot handoff (no 24 KB/32 KB env limit), and zero popups/modals.
+   - Runs IronPython-first in **~15–50 ms** with zero cold `ansys.aedt.core` import, stat-only revision binding, UTF-8 temp-file snapshot handoff (no 24 KB/32 KB env limit), and zero popups/modals, then returns control at once. A detached Python process stores the context and writes the clipboard shortly after.
+   - Each click appends where its time went (`aedt_capture_ms`, `process_start_ms`, `store_ms`, `clipboard_ms`, `total_ms`) or why it failed to `~/.ansysem-agent/logs/copy-for-ai.jsonl`.
    - Atomically writes a full `eda.context-ref/v1` JSON record (including exact `session {pid, port, transport, display}`, `eda_version`, `hostname`, and `branch_items[]` for tree `/Item` clicks — resolving the focused `/Item` via Windows UI Automation when available, or setting `branch_item_unresolved: true` when AEDT does not expose the clicked leaf) to `~/.ansysem-agent/contexts/<id>.json`.
    - Copies one short, human-readable Markdown link to your clipboard (default `EDA_COPY_LINK_FORMAT=mcp-resource`; also supports `eda` or `at`):
 

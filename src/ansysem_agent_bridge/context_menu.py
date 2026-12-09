@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -13,9 +14,19 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from .context_addin import _fast_copy_launcher_source
+
 NS = "http://www.ansys.com/uiConfigMenu"
 MARKER = ".eda-agent-menu.json"
 MENU_LABEL = "Copy for AI"
+# AEDT exposes no API for the 3D Modeler canvas right-click menu. Its documented
+# per-product top menus do accept a "3d modeler" context and an accelerator, which
+# gives canvas selections the same one-action copy as the project tree.
+TOP_MENU_FILE = "HFSS.xml"
+TOP_MENU_CONTEXT = "3d modeler"
+TOP_MENU_LABEL = "EDA Agent"
+TOP_MENU_ACCELERATOR = "Ctrl+Shift+C"
+_OWNED_SCRIPT_TAGS = ("/EDA Agent Menus/", "/CopyAgentContext/Lib/menus/")
 # AEDT accepts at most 100 custom menu entries across the active menu set.
 # Keep per-design branches accurate (no dead Circuit/DRC slots on 3D HFSS)
 # while covering core EM, Circuit, Maxwell, Q3D, and Icepak designs with
@@ -81,52 +92,64 @@ def contexts():
 
 
 def _launcher(scope: str) -> str:
-    # Capture inside AEDT before launching CPython: neither a changed focus nor
-    # slow process startup may silently replace the user's clicked target.
-    # Pass the snapshot via a UTF-8 temp file (zero 24KB/32KB env limit and zero
-    # IronPython 2.7 non-ASCII env crash), wrapped in try/except for zero popups.
-    return """# Generated Copy for AI menu entry. Runs inside AEDT (IronPython).
-import json
-import os
-import tempfile
+    return _fast_copy_launcher_source(bridge_python=sys.executable, scope=scope)
 
-def _eda_run_menu():
-    _eda_base = os.path.join(
-        oDesktop.GetPersonalLibDirectory(), "Toolkits", "Project", "CopyAgentContext"
+
+def _owned(menu) -> bool:
+    script = menu.findtext(f"{{{NS}}}ScriptPath", "")
+    return any(tag in script for tag in _OWNED_SCRIPT_TAGS)
+
+
+def _remove_owned_top_menu(root) -> None:
+    for context in root:
+        for top in list(context.findall(f"{{{NS}}}TopMenu")):
+            owned = [menu for menu in top.findall(f"{{{NS}}}CustomMenu") if _owned(menu)]
+            for menu in owned:
+                top.remove(menu)
+            if owned and len(top) == 1 and top.findtext(f"{{{NS}}}MenuName") == TOP_MENU_LABEL:
+                context.remove(top)
+
+
+def _install_top_menu(destination: Path, script: str) -> dict[str, Any] | None:
+    """Add EDA Agent > Copy for AI (with accelerator) to the HFSS 3D Modeler menu bar."""
+    path = destination / TOP_MENU_FILE
+    root = (
+        ET.parse(path).getroot()
+        if path.exists()
+        else ET.Element(f"{{{NS}}}DesignerMenu", action="useDefault")
     )
-    _eda_source = os.path.join(_eda_base, "Lib", "native_selection.py")
-    _eda_ns = {"__name__": "eda_agent_native_selection"}
-    with open(_eda_source, "r") as _eda_stream:
-        exec(compile(_eda_stream.read(), _eda_source, "exec"), _eda_ns)
-    _eda_snapshot = _eda_ns["capture"](oDesktop, SCOPE_PLACEHOLDER)
-    _eda_payload = json.dumps(_eda_snapshot, ensure_ascii=True).encode("utf-8")
-    _eda_fd, _eda_snap_file = tempfile.mkstemp(prefix="eda-aedt-ctx-", suffix=".json")
-    try:
-        with os.fdopen(_eda_fd, "wb") as _eda_out:
-            _eda_out.write(_eda_payload)
-        _eda_launcher = os.path.join(_eda_base, "run_pyaedt_toolkit_script.py")
-        _eda_globals = dict(globals())
-        _eda_globals["_eda_snapshot_file"] = _eda_snap_file
-        with open(_eda_launcher, "r") as _eda_stream:
-            exec(compile(_eda_stream.read(), _eda_launcher, "exec"), _eda_globals)
-    finally:
-        try:
-            if os.path.exists(_eda_snap_file):
-                os.remove(_eda_snap_file)
-        except Exception:
-            pass
-
-try:
-    _eda_run_menu()
-except Exception as _eda_exc:
-    try:
-        oDesktop.AddMessage("", "", 2, "Copy for AI error: %s" % (_eda_exc,))
-    except Exception:
-        try:
-            oDesktop.AddMessage("", "", 2, "Copy for AI error: " + repr(_eda_exc))
-        except Exception:
-            pass
-""".replace("SCOPE_PLACEHOLDER", repr(scope))
+    if root.get("action") != "useDefault":
+        return None  # A replacing menu set is the user's choice; leave it untouched.
+    _remove_owned_top_menu(root)
+    context = next((c for c in root if c.get("name") == TOP_MENU_CONTEXT), None)
+    if context is None:
+        context = ET.SubElement(root, f"{{{NS}}}Context", name=TOP_MENU_CONTEXT)
+    top = next(
+        (
+            m
+            for m in context.findall(f"{{{NS}}}TopMenu")
+            if m.findtext(f"{{{NS}}}MenuName") == TOP_MENU_LABEL
+        ),
+        None,
+    )
+    if top is None:
+        top = ET.SubElement(context, f"{{{NS}}}TopMenu", action="add")
+        ET.SubElement(top, f"{{{NS}}}MenuName").text = TOP_MENU_LABEL
+    menu = ET.SubElement(top, f"{{{NS}}}CustomMenu", action="add")
+    ET.SubElement(menu, f"{{{NS}}}MenuName").text = MENU_LABEL
+    ET.SubElement(menu, f"{{{NS}}}ScriptPath").text = script
+    ET.SubElement(menu, f"{{{NS}}}ShowBitMap").text = "No"
+    ET.SubElement(menu, f"{{{NS}}}Accelerator").text = TOP_MENU_ACCELERATOR
+    ET.indent(root)
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+    return {
+        "file": TOP_MENU_FILE,
+        "context": TOP_MENU_CONTEXT,
+        "menu": TOP_MENU_LABEL,
+        "label": MENU_LABEL,
+        "accelerator": TOP_MENU_ACCELERATOR,
+        "script": script,
+    }
 
 
 def _resolve_ui_parent(aedt_root: Path) -> Path | None:
@@ -282,6 +305,12 @@ def install(
             ET.SubElement(menu, f"{{{NS}}}ScriptPath").text = script
             owned.append({"context": context_name, "label": MENU_LABEL, "script": script})
 
+        top_file = hashlib.sha256(b"top:auto").hexdigest()[:16] + ".py"
+        staged_scripts[top_file] = _launcher("auto")
+        top_menu = _install_top_menu(
+            stage, "$PERSONALLIB/Toolkits/Project/CopyAgentContext/Lib/menus/" + top_file
+        )
+
         ET.indent(root)
         custom_count = len(list(root.iter(f"{{{NS}}}CustomMenu")))
         for path in stage.glob("*.xml"):
@@ -297,6 +326,7 @@ def install(
             "previous": previous,
             "personal_lib": str(personal_lib),
             "entries": owned,
+            "top_menu": top_menu,
         }
         (stage / MARKER).write_text(json.dumps(record, indent=2), encoding="utf-8")
 
@@ -393,6 +423,17 @@ def install(
         if any("maximum number of custom menus" in str(m).lower() for m in messages):
             _restore_menu_set(desktop, previous)
             raise RuntimeError("AEDT rejected menu entries because its custom-menu table is full")
+        rejected = next(
+            (
+                str(m)
+                for m in messages
+                if name in str(m) and "error found when processing ui config file" in str(m).lower()
+            ),
+            None,
+        )
+        if rejected:
+            desktop.odesktop.SetCustomMenuSet(previous)
+            raise RuntimeError(f"AEDT rejected the Agent menu XML: {rejected}")
     return {"status": "ready", **record, "activation_required": desktop is None}
 
 
@@ -426,8 +467,18 @@ def status(registration: dict[str, Any] | None) -> dict[str, Any]:
             for m in c.findall(f"{{{NS}}}CustomMenu")
             if m.get("action") == "add"
         ]
+        top = marker.get("top_menu")
+        top_ready = (
+            top is None
+            or [
+                m.findtext(f"{{{NS}}}ScriptPath")
+                for m in ET.parse(directory / top["file"]).getroot().iter(f"{{{NS}}}CustomMenu")
+            ].count(top["script"])
+            == 1
+        )
         ready = (
-            root.get("action") == "useDefault"
+            top_ready
+            and root.get("action") == "useDefault"
             and has_selection_ctx
             and marker == {k: registration[k] for k in marker}
             and all(
@@ -457,12 +508,23 @@ def uninstall(registration: dict[str, Any] | None, *, backup: Path, desktop=None
     shutil.copytree(directory, backup / "right-click-menu", dirs_exist_ok=True)
     # Keep a valid named menu set for open AEDT sessions until their next UI
     # switch. Remove only our entries and prune empty <Context> shells.
+    ET.register_namespace("", NS)
+    ctx_tag = f"{{{NS}}}Context"
+    top_path = directory / TOP_MENU_FILE
+    if top_path.is_file():
+        top_root = ET.parse(top_path).getroot()
+        _remove_owned_top_menu(top_root)
+        _prune_empty_contexts(top_root)
+        if any(c.tag == ctx_tag for c in top_root):
+            ET.indent(top_root)
+            top_bytes = ET.tostring(top_root, encoding="utf-8", xml_declaration=True)
+            _write_atomic_bytes(top_path, top_bytes)
+        else:
+            top_path.unlink(missing_ok=True)
     xml_path = directory / "RightClickMenu.xml"
     if not xml_path.is_file():
         return
-    ET.register_namespace("", NS)
     root = ET.parse(xml_path).getroot()
-    ctx_tag = f"{{{NS}}}Context"
     for context in list(root):
         if context.tag != ctx_tag:
             continue

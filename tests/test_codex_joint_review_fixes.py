@@ -99,10 +99,8 @@ def test_fix1_ironpython_uses_dotnet_utf8_on_posix_and_cleans_up_on_timeout(
 ) -> None:
     src = context_addin._fast_copy_launcher_source(bridge_python=sys.executable)
     assert "subprocessdotnet" not in src
-    assert "if sys.platform == 'cli':" in src
-    assert "proc.Kill()" in src
-    assert "proc.kill()" in src
-    assert "proc.wait()" not in src
+    assert 'if sys.platform == "cli":' in src
+    assert ".wait(" not in src and "WaitForExit(" not in src
 
     # Install fake System.Diagnostics and System.Text to exercise the IronPython .NET path
     events: dict[str, object] = {}
@@ -236,53 +234,35 @@ def test_fix1_ironpython_uses_dotnet_utf8_on_posix_and_cleans_up_on_timeout(
         exec(compile(patched_src, "<fast-launcher>", "exec"), ns)
         return messages
 
-    # 1a. POSIX IronPython Unicode output succeeds via .NET Process with UTF-8 + sanitized env
+    # 1a. POSIX IronPython starts the worker via .NET Process with a sanitized env and
+    # returns at once; the worker (not AEDT) owns and deletes the snapshot file.
     msgs_ok = _run_launcher_as_posix_cli("unicode_ok")
     psi = events["psi"]
     assert psi.UseShellExecute is False
     assert psi.CreateNoWindow is True
-    assert psi.StandardOutputEncoding == "UTF8-SENTINEL"
-    assert psi.StandardErrorEncoding == "UTF8-SENTINEL"
+    assert psi.WorkingDirectory == str(tmp_path)
     assert psi.EnvironmentVariables["ANSYSEM_CONTEXT_BOOTSTRAPPED"] == "1"
     for stripped in ("LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "TKPATH"):
         assert stripped not in psi.EnvironmentVariables
     assert events["proc"].disposed is True
-    assert any("微带线_001" in m for sev, m in msgs_ok if sev == 0)
-    assert all(not Path(p).exists() for p in created_snaps)
+    assert msgs_ok == []
+    assert "--delete-snapshot" in psi.Arguments
+    (snap,) = created_snaps
+    assert snap in psi.Arguments
+    assert json.loads(Path(snap).read_text(encoding="utf-8"))["project_name"] == "测试工程"
+    Path(snap).unlink()
 
-    # 1b. POSIX IronPython timeout kills child, disposes handle, and cleans up snapshot file
-    created_snaps.clear()
-    msgs_to = _run_launcher_as_posix_cli("timeout")
-    assert events["proc"].killed is True
-    assert events["proc"].disposed is True
-    assert any("timed out" in m for sev, m in msgs_to if sev == 2)
-    assert created_snaps and all(not Path(p).exists() for p in created_snaps)
-
-    # 1c. Child start crash still cleans up snapshot file
+    # 1b. A worker that cannot start is reported in AEDT and leaves no snapshot behind
     created_snaps.clear()
     msgs_err = _run_launcher_as_posix_cli("crash")
     assert any("spawn exploded" in m for sev, m in msgs_err if sev == 2)
+    assert events["proc"].disposed is True
     assert created_snaps and all(not Path(p).exists() for p in created_snaps)
 
-    # 1d. CPython fallback _run_child_subprocess kills timed-out child and leaves zero temp files
-    sub_dir = tmp_path / "sub_temp"
-    sub_dir.mkdir()
-    ns_sub: dict = {}
-    helper_only = src.split("def _run_copy_for_ai():", 1)[0]
-    exec(compile(helper_only, "<fast-launcher-helpers>", "exec"), ns_sub)
-    ns_sub["_WAIT_TIMEOUT_SEC"] = 0.15
-    ns_sub["tempfile"] = SimpleNamespace(
-        mkstemp=lambda **kw: real_mkstemp(dir=str(sub_dir), **kw),
-        gettempdir=lambda: str(sub_dir),
-    )
-    rc, out_t, err_t = ns_sub["_run_child_subprocess"](
-        [sys.executable, "-c", "import time; time.sleep(30)"]
-    )
-    assert rc is None and out_t == "" and err_t == ""
-    assert list(sub_dir.iterdir()) == []
-
-    # 1e. Pure-Python _quote_dotnet_args quotes spaces & embedded quotes cleanly
-    quoted = ns_sub["_quote_dotnet_args"](["--snapshot-file", '/tmp/my dir/a "b".json'])
+    # 1c. Pure-Python _quote_dotnet_args quotes spaces & embedded quotes cleanly
+    ns_helpers: dict = {}
+    exec(compile(src.split("def run_copy_for_ai(", 1)[0], "<helpers>", "exec"), ns_helpers)
+    quoted = ns_helpers["_quote_dotnet_args"](["--snapshot-file", '/tmp/my dir/a "b".json'])
     assert quoted == '--snapshot-file "/tmp/my dir/a \\"b\\".json"'
 
 

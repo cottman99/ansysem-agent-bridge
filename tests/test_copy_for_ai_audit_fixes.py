@@ -506,8 +506,8 @@ def test_p0_6_snapshot_file_handles_large_non_ascii_payload_without_env_var(
     assert "try:" in menu_src and "AddMessage" in menu_src
     assert "ANSYSEM_CONTEXT_CAPTURE" not in launcher_src
     assert "--snapshot-file" in launcher_src
-    assert "_run_child_dotnet" in launcher_src
-    assert "sys.platform != 'cli'" in launcher_src
+    assert "System.Diagnostics" in launcher_src
+    assert 'sys.platform == "cli"' in launcher_src
 
     big_objects = [f"微带线_{i:04d}" for i in range(2500)]
     snap = {
@@ -745,12 +745,10 @@ def test_p1_8_clipboard_retries_no_tkinter_fallback_linux_tools_and_bounded_wait
         aedt_context_tool._copy_text("hello-xsel")
         assert ran_cmds[-1] == ["/usr/bin/xsel", "--clipboard", "--input"]
 
-    # 3. Fast launcher bounds wait time with proc.poll() and WaitForExit (no unbounded proc.wait())
+    # 3. Fast launcher never blocks AEDT on the worker (detached; the worker logs outcomes)
     launcher_src = context_addin._fast_copy_launcher_source(bridge_python=sys.executable)
-    assert "proc.wait()" not in launcher_src
-    assert "proc.poll()" in launcher_src
-    assert "WaitForExit(" in launcher_src
-    assert "_WAIT_TIMEOUT_SEC" in launcher_src
+    assert ".wait(" not in launcher_src
+    assert "WaitForExit(" not in launcher_src
 
 
 # --- P1-9: Sub-object classification & objects vs hierarchy mismatch ---

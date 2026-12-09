@@ -20,6 +20,9 @@ from typing import Any
 
 from .config import agent_home, avoid_home_cwd_for_pyaedt, load_config
 
+# Wall-clock time this process reached Python, to split AEDT-side and process start-up time.
+_PROCESS_STARTED_AT = time.time()
+
 CONTEXT_REF_SCHEMA = "eda.context-ref/v1"
 DEFAULT_MCP_SERVER_NAME = "eda-bridge-runtime"
 DEFAULT_COPY_LINK_FORMAT = "mcp-resource"
@@ -784,8 +787,11 @@ def capture_context(
     snapshot_file: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capture active AEDT selection/design/branch, save context-ref/v1, and copy link."""
+    started = time.perf_counter()
     identity = _desktop_identity(scope=scope, snapshot_file=snapshot_file)
     record = store_context(identity, host_tag=host_tag)
+    stored = time.perf_counter()
+    _COPY_STAGES["store_ms"] = round((stored - started) * 1000.0, 1)
     if copy_to_clipboard:
         link = format_copy_link(record["id"], record["label"])
         try:
@@ -795,7 +801,40 @@ def capture_context(
                 f"Saved context {record['uri']} to disk, but clipboard update failed ({exc}); "
                 "your clipboard may still contain previous content."
             ) from exc
+        finally:
+            _COPY_STAGES["clipboard_ms"] = round((time.perf_counter() - stored) * 1000.0, 1)
+    else:
+        _COPY_STAGES["clipboard_ms"] = 0.0
     return record
+
+
+_COPY_STAGES: dict[str, Any] = {}
+
+
+def _log_copy_outcome(error: BaseException | None = None) -> None:
+    """Append one line per Copy for AI click: where the time went, or why it failed.
+
+    AEDT no longer waits for this process, so this log is where a failed click shows up.
+    """
+    raw_t0 = os.environ.get("ANSYSEM_COPY_T0")
+    if not raw_t0:
+        return
+    with suppress(Exception):
+        t0 = float(raw_t0)
+        entry: dict[str, Any] = {"at": _utc_now(), "ok": error is None}
+        capture_ms = os.environ.get("ANSYSEM_COPY_CAPTURE_MS")
+        if capture_ms:
+            entry["aedt_capture_ms"] = float(capture_ms)
+        entry["process_start_ms"] = round((_PROCESS_STARTED_AT - t0) * 1000.0, 1)
+        entry.update(_COPY_STAGES)
+        entry["total_ms"] = round((time.time() - t0) * 1000.0, 1)
+        if error is not None:
+            entry["phase"] = "clipboard" if "clipboard_ms" in _COPY_STAGES else "store"
+            entry["error"] = f"{type(error).__name__}: {error}"
+        logs = agent_home(ensure=True) / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with (logs / "copy-for-ai.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def _prepare_button_process(
@@ -855,24 +894,30 @@ def main(
     bootstrapped: bool = False,
     delete_snapshot: bool = False,
 ) -> dict[str, Any]:
+    _COPY_STAGES.clear()
     resolved_snapshot = (
         Path(snapshot_file).expanduser().resolve() if snapshot_file is not None else None
     )
     if bootstrapped:
         os.environ["ANSYSEM_CONTEXT_BOOTSTRAPPED"] = "1"
-    _prepare_button_process(
-        action,
-        snapshot_file=resolved_snapshot,
-        delete_snapshot=delete_snapshot,
-    )
-    if action != "copy":
-        raise ValueError(f"unsupported context action: {action}")
     try:
-        record = capture_context(snapshot_file=resolved_snapshot)
-    finally:
-        if delete_snapshot and resolved_snapshot is not None:
-            with suppress(OSError):
-                resolved_snapshot.unlink(missing_ok=True)
+        _prepare_button_process(
+            action,
+            snapshot_file=resolved_snapshot,
+            delete_snapshot=delete_snapshot,
+        )
+        if action != "copy":
+            raise ValueError(f"unsupported context action: {action}")
+        try:
+            record = capture_context(snapshot_file=resolved_snapshot)
+        finally:
+            if delete_snapshot and resolved_snapshot is not None:
+                with suppress(OSError):
+                    resolved_snapshot.unlink(missing_ok=True)
+    except BaseException as exc:
+        _log_copy_outcome(exc)
+        raise
+    _log_copy_outcome()
     print(format_copy_link(record["id"], record["label"]))
     return record
 
