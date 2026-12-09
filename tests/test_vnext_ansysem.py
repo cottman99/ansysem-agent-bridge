@@ -39,73 +39,15 @@ def test_canonical_ops_and_detach_policy() -> None:
     assert DurableAnsysService.should_detach(RequestV2(operation="bridge.info")) is False
 
 
-def test_live_patch_rollback_and_patch_store_uses_agent_home(tmp_path: Path, monkeypatch) -> None:
-    custom_home = tmp_path / "custom_ansys_home"
-    monkeypatch.setenv("ANSYSEM_AGENT_HOME", str(custom_home))
-    adapter = AnsysBridgeAdapter()
-    calls: list[dict] = []
+def test_rollback_is_retired() -> None:
+    import pytest
+    from eda_bridge_runtime.errors import ExecutionError
 
-    def fake_subprocess(*, target, req_payload, wait_sec):
-        del wait_sec
-        calls.append({"target": dict(target), "req": dict(req_payload)})
-        if req_payload["action"] == "rollback":
-            return {
-                "ok": True,
-                "rolled_back": True,
-                "rollback_mode": req_payload["rollback_mode"],
-                "detail": "rolled back cleanly",
-            }
-        return {
-            "ok": True,
-            "session": {"pid": 4321, "port": 50077, "version": "2026.1"},
-            "project": "DemoProj",
-            "design": req_payload.get("branch_name") or "Design1",
-            "source_design": "Design1",
-            "branch_name": req_payload.get("branch_name"),
-            "cellview": f"DemoProj:{req_payload.get('branch_name') or 'Design1'}",
-            "stdout": "patched\n",
-            "stderr": "",
-            "program_result": {"ok": True},
-            "validation_result": {"status": "passed"},
-            "elapsed_ms": 12.0,
-        }
-
-    monkeypatch.setattr(adapter, "_aedt_live_subprocess", fake_subprocess)
-
-    in_place_req = RequestV2(
-        operation="eda.live_patch",
-        target={"session": {"pid": 4321, "port": 50077}},
-        payload={"code": "def run(api, ctx): return {'ok': True}"},
-    )
-    res_undo = adapter.op_eda_live_patch(in_place_req)
-    assert res_undo["rollback_mode"] == "aedt_undo"
-    assert res_undo["rollback_scope"] == "single_undo_step"
-    assert "rollback_warning" in res_undo
-    assert res_undo["stdout"] == "patched\n"
-    assert (custom_home / "runtime" / "patches.json").is_file()
-
-    branch_req = RequestV2(
-        operation="eda.live_patch",
-        target={"session": {"pid": 4321, "port": 50077}},
-        payload={
-            "branch_name": "Design1_branch",
-            "code": "def run(api, ctx): return {'ok': True}",
-        },
-    )
-    res_branch = adapter.op_eda_live_patch(branch_req)
-    assert res_branch["rollback_mode"] == "delete_branch"
-    assert res_branch["rollback_scope"] == "atomic_branch"
-    assert res_branch["branch_name"] == "Design1_branch"
-    assert "rollback_warning" not in res_branch
-
-    rb = adapter.op_eda_rollback(
-        RequestV2(operation="eda.rollback", payload={"patch_id": res_branch["patch_id"]})
-    )
-    assert rb["rolled_back"] is True
-    assert rb["rollback_mode"] == "delete_branch"
-    # Verify rollback reused the recorded session (pid, port)
-    assert calls[-1]["target"]["session"]["pid"] == 4321
-    assert calls[-1]["target"]["session"]["port"] == 50077
+    with pytest.raises(
+        ExecutionError, match="In-place programmatic rollback has been retired"
+    ) as err:
+        AnsysBridgeAdapter().op_eda_rollback(RequestV2(operation="eda.rollback"))
+    assert err.value.to_dict()["code"] == "unsupported_operation"
 
 
 def test_live_subprocess_honors_captured_pid_and_port_instead_of_first_active(
