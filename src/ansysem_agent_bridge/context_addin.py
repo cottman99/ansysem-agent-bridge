@@ -160,6 +160,15 @@ def _assets_root() -> Path:
     return Path(__file__).parent / "aedt_addin_assets"
 
 
+def _release_desktop(desktop: Any) -> None:
+    if desktop is None:
+        return
+    release = getattr(desktop, "release_desktop", None)
+    if callable(release):
+        with suppress(Exception):
+            release(close_projects=False, close_on_exit=False)
+
+
 def _fast_copy_launcher_source(*, bridge_python: str) -> str:
     """Direct IronPython Copy for AI launcher (~15-50 ms, zero PyAEDT import, zero popups)."""
     return (
@@ -167,47 +176,172 @@ def _fast_copy_launcher_source(*, bridge_python: str) -> str:
         "# zero PyAEDT import, zero gRPC reconnect, zero modal popups.\n"
         "import json\n"
         "import os\n"
+        "import sys\n"
+        "import tempfile\n"
+        "import time\n"
         "\n"
         "_BRIDGE_PYTHON = " + repr(bridge_python) + "\n"
+        "_WAIT_TIMEOUT_SEC = 5.0\n"
+        "\n"
+        "def _read_text(path):\n"
+        "    try:\n"
+        "        with open(path, 'rb') as fh:\n"
+        "            return fh.read().decode('utf-8', 'replace').strip()\n"
+        "    except Exception:\n"
+        "        return ''\n"
+        "\n"
+        "def _remove_quiet(path):\n"
+        "    if not path:\n"
+        "        return\n"
+        "    try:\n"
+        "        if os.path.exists(path):\n"
+        "            os.remove(path)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "\n"
+        "def _run_child_dotnet(cmd):\n"
+        "    import subprocess\n"
+        "    from System.Diagnostics import Process, ProcessStartInfo\n"
+        "    from System.Text import Encoding\n"
+        "    psi = ProcessStartInfo(cmd[0], subprocess.list2cmdline(cmd[1:]))\n"
+        "    psi.UseShellExecute = False\n"
+        "    psi.CreateNoWindow = True\n"
+        "    psi.RedirectStandardOutput = True\n"
+        "    psi.RedirectStandardError = True\n"
+        "    psi.StandardOutputEncoding = Encoding.UTF8\n"
+        "    psi.StandardErrorEncoding = Encoding.UTF8\n"
+        "    out_lines = []\n"
+        "    err_lines = []\n"
+        "    proc = Process()\n"
+        "    proc.StartInfo = psi\n"
+        "    def _on_out(_sender, ev):\n"
+        "        if ev.Data is not None:\n"
+        "            out_lines.append(ev.Data)\n"
+        "    def _on_err(_sender, ev):\n"
+        "        if ev.Data is not None:\n"
+        "            err_lines.append(ev.Data)\n"
+        "    proc.OutputDataReceived += _on_out\n"
+        "    proc.ErrorDataReceived += _on_err\n"
+        "    proc.Start()\n"
+        "    proc.BeginOutputReadLine()\n"
+        "    proc.BeginErrorReadLine()\n"
+        "    if not proc.WaitForExit(int(_WAIT_TIMEOUT_SEC * 1000)):\n"
+        "        try:\n"
+        "            proc.Kill()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        return None, '', ''\n"
+        "    proc.WaitForExit()\n"
+        "    return int(proc.ExitCode), '\\n'.join(out_lines).strip(), '\\n'.join(err_lines).strip()\n"
+        "\n"
+        "def _run_child_subprocess(cmd):\n"
+        "    if os.name == 'posix':\n"
+        "        import subprocessdotnet as subprocess\n"
+        "    else:\n"
+        "        import subprocess\n"
+        "    out_fd, out_path = tempfile.mkstemp(prefix='eda-aedt-out-', suffix='.txt')\n"
+        "    err_fd, err_path = tempfile.mkstemp(prefix='eda-aedt-err-', suffix='.txt')\n"
+        "    try:\n"
+        "        kwargs = {}\n"
+        "        if os.name == 'posix':\n"
+        "            env = dict(os.environ)\n"
+        "            env['ANSYSEM_CONTEXT_BOOTSTRAPPED'] = '1'\n"
+        "            for key in ('LD_LIBRARY_PATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'TKPATH'):\n"
+        "                env.pop(key, None)\n"
+        "            kwargs['env'] = env\n"
+        "        elif os.name == 'nt' and sys.platform != 'cli':\n"
+        "            kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)\n"
+        "        out_fh = os.fdopen(out_fd, 'wb')\n"
+        "        err_fh = os.fdopen(err_fd, 'wb')\n"
+        "        try:\n"
+        "            kwargs['stdout'] = out_fh\n"
+        "            kwargs['stderr'] = err_fh\n"
+        "            proc = subprocess.Popen(cmd, **kwargs)\n"
+        "            deadline = time.time() + _WAIT_TIMEOUT_SEC\n"
+        "            rc = proc.poll()\n"
+        "            while rc is None and time.time() < deadline:\n"
+        "                time.sleep(0.02)\n"
+        "                rc = proc.poll()\n"
+        "            if rc is None:\n"
+        "                try:\n"
+        "                    proc.terminate()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "                return None, '', ''\n"
+        "        finally:\n"
+        "            try:\n"
+        "                out_fh.close()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            try:\n"
+        "                err_fh.close()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "        return rc, _read_text(out_path), _read_text(err_path)\n"
+        "    finally:\n"
+        "        _remove_quiet(out_path)\n"
+        "        _remove_quiet(err_path)\n"
         "\n"
         "def _run_copy_for_ai():\n"
         "    base = os.path.join(\n"
         "        oDesktop.GetPersonalLibDirectory(), 'Toolkits', 'Project', 'CopyAgentContext'\n"
         "    )\n"
-        "    captured = os.environ.get('ANSYSEM_CONTEXT_CAPTURE')\n"
-        "    if not captured:\n"
-        "        ns_file = os.path.join(base, 'Lib', 'native_selection.py')\n"
-        "        ns = {'__name__': 'eda_agent_native_selection'}\n"
-        "        with open(ns_file, 'r') as fh:\n"
-        "            exec(compile(fh.read(), ns_file, 'exec'), ns)\n"
-        "        identity = ns['capture'](oDesktop, 'auto')\n"
-        "        captured = json.dumps(identity, ensure_ascii=True)\n"
-        "    if os.name == 'posix':\n"
-        "        import subprocessdotnet as subprocess\n"
-        "    else:\n"
-        "        import subprocess\n"
-        "    env = dict(os.environ)\n"
-        "    env['ANSYSEM_CONTEXT_CAPTURE'] = captured\n"
-        "    env['ANSYSEM_CONTEXT_BOOTSTRAPPED'] = '1'\n"
-        "    if os.name == 'posix':\n"
-        "        for key in ('LD_LIBRARY_PATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'TKPATH'):\n"
-        "            env.pop(key, None)\n"
-        "    cmd = [_BRIDGE_PYTHON, '-m', 'ansysem_agent_bridge.aedt_context_tool', 'copy']\n"
-        "    kwargs = {'env': env}\n"
-        "    if os.name == 'nt':\n"
-        "        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)\n"
-        "    proc = subprocess.Popen(cmd, **kwargs)\n"
-        "    rc = proc.wait()\n"
-        "    if rc != 0:\n"
-        "        oDesktop.AddMessage('', '', 2, 'Copy for AI exited with code ' + str(rc))\n"
+        "    snap_path = globals().get('_eda_snapshot_file')\n"
+        "    owns_snap = False\n"
+        "    try:\n"
+        "        if not snap_path or not os.path.isfile(snap_path):\n"
+        "            ns_file = os.path.join(base, 'Lib', 'native_selection.py')\n"
+        "            ns = {'__name__': 'eda_agent_native_selection'}\n"
+        "            with open(ns_file, 'r') as fh:\n"
+        "                exec(compile(fh.read(), ns_file, 'exec'), ns)\n"
+        "            identity = ns['capture'](oDesktop, 'auto')\n"
+        "            payload = json.dumps(identity, ensure_ascii=True).encode('utf-8')\n"
+        "            fd, snap_path = tempfile.mkstemp(prefix='eda-aedt-ctx-', suffix='.json')\n"
+        "            owns_snap = True\n"
+        "            with os.fdopen(fd, 'wb') as out_fh:\n"
+        "                out_fh.write(payload)\n"
+        "        cmd = [\n"
+        "            _BRIDGE_PYTHON,\n"
+        "            '-m',\n"
+        "            'ansysem_agent_bridge.aedt_context_tool',\n"
+        "            'copy',\n"
+        "            '--bootstrapped',\n"
+        "            '--snapshot-file',\n"
+        "            snap_path,\n"
+        "        ]\n"
+        "        if os.name == 'nt' and sys.platform == 'cli':\n"
+        "            rc, stdout_text, stderr_text = _run_child_dotnet(cmd)\n"
+        "        else:\n"
+        "            rc, stdout_text, stderr_text = _run_child_subprocess(cmd)\n"
+        "        if rc is None:\n"
+        "            oDesktop.AddMessage(\n"
+        "                '',\n"
+        "                '',\n"
+        "                2,\n"
+        "                'Copy for AI timed out after %.1fs; clipboard may still hold previous content.'\n"
+        "                % _WAIT_TIMEOUT_SEC,\n"
+        "            )\n"
+        "            return\n"
+        "        if rc != 0:\n"
+        "            detail = stderr_text.splitlines()[-1] if stderr_text else ('exit code ' + str(rc))\n"
+        "            oDesktop.AddMessage('', '', 2, 'Copy for AI failed: ' + detail)\n"
+        "        elif stdout_text:\n"
+        "            summary = stdout_text.splitlines()[-1]\n"
+        "            oDesktop.AddMessage('', '', 0, 'Copy for AI: ' + summary)\n"
+        "    finally:\n"
+        "        if owns_snap:\n"
+        "            _remove_quiet(snap_path)\n"
         "\n"
         "try:\n"
         "    _run_copy_for_ai()\n"
         "except Exception as _exc:\n"
         "    try:\n"
-        "        oDesktop.AddMessage('', '', 2, 'Copy for AI error: ' + str(_exc))\n"
+        "        oDesktop.AddMessage('', '', 2, 'Copy for AI error: %s' % (_exc,))\n"
         "    except Exception:\n"
-        "        pass\n"
+        "        try:\n"
+        "            oDesktop.AddMessage('', '', 2, 'Copy for AI error: ' + repr(_exc))\n"
+        "        except Exception:\n"
+        "            pass\n"
     )
 
 
@@ -250,6 +384,7 @@ def install(
     port: int | None = None,
     process_id: int | None = None,
     profile_id: str | None = None,
+    aedt_root: str | Path | None = None,
 ) -> dict[str, Any]:
     live_args = (version, port, process_id)
     if any(value is not None for value in live_args) and not all(
@@ -263,91 +398,98 @@ def install(
     desktop = None
     if all(value is not None for value in live_args):
         desktop = _connect_desktop(version=str(version), port=int(port), process_id=int(process_id))
-    root = (
-        Path(personal_lib).expanduser().resolve()
-        if personal_lib
-        else _live_personal_lib(desktop)
-        if desktop
-        else _configured_personal_lib(profile_id)
-    )
-    if desktop and personal_lib and root != _live_personal_lib(desktop):
-        raise ValueError(
-            f"Explicit PersonalLib {root} does not match live AEDT PersonalLib "
-            f"{_live_personal_lib(desktop)}"
+    try:
+        root = (
+            Path(personal_lib).expanduser().resolve()
+            if personal_lib
+            else _live_personal_lib(desktop)
+            if desktop
+            else _configured_personal_lib(profile_id)
         )
-    backup = _backup(root)
-    project = root / "Toolkits" / "Project"
-    previous_manifest: dict[str, Any] = {}
-    with suppress(OSError, ValueError):
-        previous_manifest = json.loads((project / MANIFEST).read_text(encoding="utf-8"))
-    _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
-    installed = []
-    for name, asset in TOOLS.items():
-        ok = add_script_to_menu(
-            TOOL_DIRECTORIES[name],
-            script_file=str(_assets_root() / asset),
-            icon_file=str(_pyaedt_icon()),
-            product="Project",
-            copy_to_personal_lib=True,
-            panel=PANEL,
-            personal_lib=str(root),
-            odesktop=desktop.odesktop if desktop else None,
+        if desktop and personal_lib and root != _live_personal_lib(desktop):
+            raise ValueError(
+                f"Explicit PersonalLib {root} does not match live AEDT PersonalLib "
+                f"{_live_personal_lib(desktop)}"
+            )
+        backup = _backup(root)
+        project = root / "Toolkits" / "Project"
+        previous_manifest: dict[str, Any] = {}
+        with suppress(OSError, ValueError):
+            previous_manifest = json.loads((project / MANIFEST).read_text(encoding="utf-8"))
+        _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
+        installed = []
+        for name, asset in TOOLS.items():
+            ok = add_script_to_menu(
+                TOOL_DIRECTORIES[name],
+                script_file=str(_assets_root() / asset),
+                icon_file=str(_pyaedt_icon()),
+                product="Project",
+                copy_to_personal_lib=True,
+                panel=PANEL,
+                personal_lib=str(root),
+                odesktop=desktop.odesktop if desktop else None,
+            )
+            if not ok:
+                raise RuntimeError(f"PyAEDT did not install Context Add-in action: {name}")
+            installed.append(name)
+        # Linux AEDT treats spaces in toolkit script paths as argument separators:
+        # keep the whitespace-free directory (CopyAgentContext) and display "Copy for AI".
+        tab_config = project / "TabConfig.xml"
+        tree = ET.parse(tab_config)
+        for button in tree.iter("button"):
+            for label, directory in TOOL_DIRECTORIES.items():
+                if button.get("label") == directory:
+                    button.set("label", label)
+        tree.write(tab_config, encoding="utf-8", xml_declaration=True)
+
+        tool_dir = project / TOOL_DIRECTORY
+        lib_dir = tool_dir / "Lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_assets_root() / "native_selection.py", lib_dir / "native_selection.py")
+        (tool_dir / "run_pyaedt_toolkit_script.py").write_text(
+            _fast_copy_launcher_source(bridge_python=os.path.abspath(sys.executable)),
+            encoding="utf-8",
         )
-        if not ok:
-            raise RuntimeError(f"PyAEDT did not install Context Add-in action: {name}")
-        installed.append(name)
-    # Linux AEDT treats spaces in toolkit script paths as argument separators:
-    # keep the whitespace-free directory (CopyAgentContext) and display "Copy for AI".
-    tab_config = project / "TabConfig.xml"
-    tree = ET.parse(tab_config)
-    for button in tree.iter("button"):
-        for label, directory in TOOL_DIRECTORIES.items():
-            if button.get("label") == directory:
-                button.set("label", label)
-    tree.write(tab_config, encoding="utf-8", xml_declaration=True)
 
-    tool_dir = project / TOOL_DIRECTORY
-    lib_dir = tool_dir / "Lib"
-    lib_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(_assets_root() / "native_selection.py", lib_dir / "native_selection.py")
-    (tool_dir / "run_pyaedt_toolkit_script.py").write_text(
-        _fast_copy_launcher_source(bridge_python=os.path.abspath(sys.executable)),
-        encoding="utf-8",
-    )
+        from . import context_menu
 
-    from . import context_menu
-
-    menu = context_menu.install(
-        root, desktop=desktop, registration=previous_manifest.get("right_click"), backup=backup
-    )
-    pruned = _prune_stale_artifacts(project)
-    if desktop:
-        desktop.odesktop.RefreshToolkitUI()
-    checksums = {
-        str(path.relative_to(project)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for name in OWNED_DIRECTORIES
-        for path in sorted((project / name).rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
-    }
-    manifest = {"schema_version": 2, **_signature(), "files": checksums, "right_click": menu}
-    (project / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    _remember(root, profile_id)
-    verified = status(root)
-    if verified["automation_status"] != "ready":
-        raise RuntimeError(
-            f"Context Add-in registration failed verification: {verified['actions']}"
+        menu = context_menu.install(
+            root,
+            desktop=desktop,
+            registration=previous_manifest.get("right_click"),
+            backup=backup,
+            aedt_root=aedt_root,
         )
-    return {
-        "status": verified["status"],
-        "personal_lib": str(root),
-        "installed": installed,
-        "pruned": pruned,
-        "refresh_required": desktop is None,
-        "live_session": bool(desktop),
-        "backup": str(backup),
-        "verification": verified,
-        "right_click": verified["right_click"],
-    }
+        pruned = _prune_stale_artifacts(project)
+        if desktop:
+            desktop.odesktop.RefreshToolkitUI()
+        checksums = {
+            str(path.relative_to(project)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for name in OWNED_DIRECTORIES
+            for path in sorted((project / name).rglob("*"))
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        }
+        manifest = {"schema_version": 2, **_signature(), "files": checksums, "right_click": menu}
+        (project / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        _remember(root, profile_id)
+        verified = status(root)
+        if verified["automation_status"] != "ready":
+            raise RuntimeError(
+                f"Context Add-in registration failed verification: {verified['actions']}"
+            )
+        return {
+            "status": verified["status"],
+            "personal_lib": str(root),
+            "installed": installed,
+            "pruned": pruned,
+            "refresh_required": desktop is None,
+            "live_session": bool(desktop),
+            "backup": str(backup),
+            "verification": verified,
+            "right_click": verified["right_click"],
+        }
+    finally:
+        _release_desktop(desktop)
 
 
 def status(personal_lib: str | Path | None = None) -> dict[str, Any]:
@@ -482,61 +624,102 @@ def reconcile_configured(profile_id: str | None = None) -> dict[str, Any]:
 
 def refresh(*, version: str, port: int, process_id: int) -> dict[str, Any]:
     desktop = _connect_desktop(version=version, port=port, process_id=process_id)
-    desktop.odesktop.RefreshToolkitUI()
-    root = _live_personal_lib(desktop)
-    manifest_path = root / "Toolkits" / "Project" / MANIFEST
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        menu = manifest.get("right_click", {})
-        if menu.get("name"):
-            desktop.odesktop.SetCustomMenuSet("Default")
-            desktop.odesktop.SetCustomMenuSet(menu["name"])
-            if str(desktop.odesktop.GetCustomMenuSet()) != menu["name"]:
-                raise RuntimeError("AEDT did not reload the Agent context menu")
-            menu["activation_required"] = False
-            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return {
-        "status": "ready",
-        "version": version,
-        "port": port,
-        "process_id": process_id,
-        "personal_lib": str(root),
-        "refreshed": True,
-    }
+    try:
+        desktop.odesktop.RefreshToolkitUI()
+        root = _live_personal_lib(desktop)
+        manifest_path = root / "Toolkits" / "Project" / MANIFEST
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            menu = manifest.get("right_click", {})
+            if menu.get("name") and menu.get("status") != "permission_denied":
+                previous = str(desktop.odesktop.GetCustomMenuSet())
+                try:
+                    desktop.odesktop.SetCustomMenuSet("Default")
+                    desktop.odesktop.SetCustomMenuSet(menu["name"])
+                except Exception:
+                    with suppress(Exception):
+                        desktop.odesktop.SetCustomMenuSet(previous)
+                    raise
+                if str(desktop.odesktop.GetCustomMenuSet()) != menu["name"]:
+                    with suppress(Exception):
+                        desktop.odesktop.SetCustomMenuSet(previous)
+                    raise RuntimeError("AEDT did not reload the Agent context menu")
+                menu["activation_required"] = False
+                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return {
+            "status": "ready",
+            "version": version,
+            "port": port,
+            "process_id": process_id,
+            "personal_lib": str(root),
+            "refreshed": True,
+        }
+    finally:
+        _release_desktop(desktop)
 
 
-def uninstall(personal_lib: str | Path | None = None) -> dict[str, Any]:
+def uninstall(
+    personal_lib: str | Path | None = None,
+    *,
+    version: str | None = None,
+    port: int | None = None,
+    process_id: int | None = None,
+) -> dict[str, Any]:
     from .config import load_config, save_config
 
-    root = Path(personal_lib).expanduser().resolve() if personal_lib else _configured_personal_lib()
-    backup = _backup(root)
-    project_root = root / "Toolkits" / "Project"
-    from . import context_menu
+    live_args = (version, port, process_id)
+    if any(value is not None for value in live_args) and not all(
+        value is not None for value in live_args
+    ):
+        raise ValueError("version, port, and process_id must be provided together")
+    desktop = None
+    if all(value is not None for value in live_args):
+        desktop = _connect_desktop(version=str(version), port=int(port), process_id=int(process_id))
+    try:
+        root = (
+            Path(personal_lib).expanduser().resolve()
+            if personal_lib
+            else _live_personal_lib(desktop)
+            if desktop
+            else _configured_personal_lib()
+        )
+        backup = _backup(root)
+        project_root = root / "Toolkits" / "Project"
+        from . import context_menu
 
-    with suppress(FileNotFoundError):
-        manifest = json.loads((project_root / MANIFEST).read_text(encoding="utf-8"))
-        context_menu.uninstall(manifest.get("right_click"), backup=backup)
-    removed = []
-    _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
-    for name in (*OWNED_DIRECTORIES, *LEGACY_DIRECTORIES):
-        owned = project_root / name
-        if owned.is_dir():
-            shutil.rmtree(owned)
-            removed.append(name)
-    (project_root / MANIFEST).unlink(missing_ok=True)
-    config = load_config()
-    config["context_addins"] = [
-        record
-        for record in config.get("context_addins", [])
-        if Path(record["personal_lib"]).expanduser().resolve() != root
-    ]
-    save_config(config)
-    return {
-        "status": "removed",
-        "personal_lib": str(root),
-        "removed": removed,
-        "backup": str(backup),
-    }
+        right_click_warning: str | None = None
+        with suppress(FileNotFoundError):
+            manifest = json.loads((project_root / MANIFEST).read_text(encoding="utf-8"))
+            try:
+                context_menu.uninstall(manifest.get("right_click"), backup=backup, desktop=desktop)
+            except PermissionError as exc:
+                right_click_warning = f"Could not update read-only AEDT menu directory: {exc}"
+        removed = []
+        _remove_owned_buttons(root, panels=(PANEL, LEGACY_PANEL, LEGACY_SHARED_PANEL))
+        for name in (*OWNED_DIRECTORIES, *LEGACY_DIRECTORIES):
+            owned = project_root / name
+            if owned.is_dir():
+                shutil.rmtree(owned)
+                removed.append(name)
+        (project_root / MANIFEST).unlink(missing_ok=True)
+        config = load_config()
+        config["context_addins"] = [
+            record
+            for record in config.get("context_addins", [])
+            if Path(record["personal_lib"]).expanduser().resolve() != root
+        ]
+        save_config(config)
+        result: dict[str, Any] = {
+            "status": "removed",
+            "personal_lib": str(root),
+            "removed": removed,
+            "backup": str(backup),
+        }
+        if right_click_warning:
+            result["right_click_warning"] = right_click_warning
+        return result
+    finally:
+        _release_desktop(desktop)
 
 
 def _remove_owned_buttons(root: Path, *, panels: tuple[str, ...]) -> None:

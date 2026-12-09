@@ -638,6 +638,10 @@ def detect_copy_solve_runtime(
     return ("ansys.pyaedt.hfss", "background", "aedt-project", design_name or "HFSSDesign1")
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def authorize_captured_aedt_session(
     context_id: str,
     *,
@@ -651,9 +655,18 @@ def authorize_captured_aedt_session(
         raise ValueError(f"AnsysEM context reference not found on this host: {context_id!r}")
     session = record.get("session") if isinstance(record.get("session"), dict) else {}
     pid = int(session.get("pid") or 0)
-    port = int(session.get("port") or 0)
-    if pid <= 0 or port <= 0 or not _pid_is_alive(pid):
+    raw_port = session.get("port")
+    port = int(raw_port) if (raw_port is not None and int(raw_port) > 0) else None
+    transport = str(session.get("transport") or ("grpc" if port is not None else "com"))
+    if pid <= 0 or not _pid_is_alive(pid):
         raise RuntimeError("AnsysEM context session is no longer live")
+    if transport == "grpc" and port is None:
+        raise RuntimeError("AnsysEM context session is no longer live")
+    if transport == "com" and not _is_windows():
+        raise RuntimeError(
+            "AnsysEM context session has no gRPC port (COM is Windows-only). "
+            "Restart AEDT with -grpcsrv <port>."
+        )
     recorded_project = str(record.get("workspace_or_project") or "")
     if (
         project
@@ -675,6 +688,7 @@ def authorize_captured_aedt_session(
     return {
         "pid": pid,
         "port": port,
+        "transport": transport,
         "display": session.get("display"),
         "session_id": session.get("session_id"),
         "version": recorded_version or (str(version) if version else None),
@@ -704,6 +718,10 @@ class AnsysBridgeAdapter:
                 merged.setdefault("scope", record.get("scope"))
                 merged.setdefault("selection", record.get("selection"))
                 merged.setdefault("branch_items", record.get("branch_items"))
+                if "branch_item_unresolved" in record:
+                    merged.setdefault(
+                        "branch_item_unresolved", record.get("branch_item_unresolved")
+                    )
                 if not merged.get("session") and isinstance(record.get("session"), dict):
                     merged["session"] = dict(record["session"])
         return merged
@@ -743,11 +761,14 @@ class AnsysBridgeAdapter:
             else {}
         )
         pid = session.get("pid", target.get("pid", target.get("process_id")))
-        port = session.get("port", target.get("port"))
+        raw_port = session.get("port", target.get("port"))
+        port = int(raw_port) if (raw_port is not None and int(raw_port) > 0) else None
         display = session.get("display", target.get("display"))
+        transport = session.get("transport", target.get("transport"))
         return {
             "pid": int(pid) if pid is not None else None,
-            "port": int(port) if port is not None else None,
+            "port": port,
+            "transport": str(transport) if transport in {"grpc", "com"} else None,
             "display": str(display) if display else None,
             "session_id": session.get("session_id"),
         }
@@ -788,9 +809,14 @@ class AnsysBridgeAdapter:
         data[cache_key] = {"cached_at": time.time(), "manifest": manifest}
         with suppress(Exception):
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, path)
+            finally:
+                with suppress(OSError):
+                    if tmp.exists():
+                        tmp.unlink()
 
     @staticmethod
     def _invalidate_manifest_cache() -> None:
@@ -814,9 +840,14 @@ class AnsysBridgeAdapter:
     def _save_patches(patches: dict[str, Any]) -> None:
         path = _patch_store_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(patches, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp.write_text(json.dumps(patches, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            with suppress(OSError):
+                if tmp.exists():
+                    tmp.unlink()
 
     # --- Live AEDT gRPC subprocess (honors exact captured (pid, port)!) ---
 
@@ -856,7 +887,7 @@ class AnsysBridgeAdapter:
             env["DISPLAY"] = str(session_coords["display"])
 
         runner = """
-import contextlib, io, json, re, sys, time
+import contextlib, io, json, os, re, sys, time
 from pathlib import Path
 req_path, res_path = sys.argv[1], sys.argv[2]
 req = json.loads(open(req_path, encoding="utf-8").read())
@@ -867,9 +898,62 @@ from eda_bridge_runtime.python_execution import BoundedTextIO, execute_python
 want_ver = req.get("version") or "2026.1"
 want_pid = req.get("session_pid")
 want_port = req.get("session_port")
+want_transport = req.get("session_transport")
+want_port_pos = int(want_port) if (want_port is not None and int(want_port) > 0) else None
+transport = "grpc"
 
-if want_pid is not None and want_port is not None:
-    ver, port, pid = want_ver, int(want_port), int(want_pid)
+
+def _attach_com(ver_arg, pid_arg):
+    if os.name != "nt":
+        raise RuntimeError(
+            f"AEDT PID {pid_arg} has no gRPC port (COM is Windows-only). "
+            "Restart AEDT with -grpcsrv <port> (for example: ansysedt -grpcsrv 50051)."
+        )
+    try:
+        desk = ansys.aedt.core.Desktop(
+            new_desktop=False,
+            version=ver_arg,
+            port=0,
+            aedt_process_id=int(pid_arg),
+            close_on_exit=False,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to attach to Windows COM AEDT session PID {pid_arg}: {exc}. "
+            "Launch AEDT with -grpcsrv <port> (e.g. ansysedt.exe -grpcsrv 50051) "
+            "for reliable binding."
+        ) from exc
+    actual = int(desk.odesktop.GetProcessID())
+    if actual != int(pid_arg):
+        with contextlib.suppress(Exception):
+            desk.release_desktop(close_projects=False, close_on_exit=False)
+        raise RuntimeError(
+            f"Requested Windows COM AEDT PID {pid_arg} does not match attached PID {actual}. "
+            "Launch AEDT with -grpcsrv <port> for multi-instance binding."
+        )
+    return desk
+
+
+def _discover_all_sessions():
+    seen = {}
+    versions = []
+    for cand in (want_ver, "2026.1", "2025.2", "2025.1", "2027.1"):
+        if cand and cand not in versions:
+            versions.append(cand)
+    for cand_ver in versions:
+        try:
+            sess = active_sessions(version=cand_ver)
+        except Exception:
+            sess = {}
+        for spid, sport in (sess or {}).items():
+            ipid = int(spid)
+            if ipid not in seen:
+                seen[ipid] = (cand_ver, int(sport))
+    return seen
+
+
+if want_pid is not None and want_port_pos is not None:
+    ver, port, pid = want_ver, want_port_pos, int(want_pid)
     desktop = ansys.aedt.core.Desktop(
         new_desktop=False,
         version=ver,
@@ -880,13 +964,13 @@ if want_pid is not None and want_port is not None:
     actual_pid = int(desktop.odesktop.GetProcessID())
     if actual_pid != pid:
         with contextlib.suppress(Exception):
-            desktop.release_desktop(close_projects=False, close_desktop=False)
+            desktop.release_desktop(close_projects=False, close_on_exit=False)
         raise RuntimeError(
             f"Requested AEDT session PID {pid} on port {port} "
             f"does not match attached PID {actual_pid}"
         )
-elif want_port is not None:
-    ver, port = want_ver, int(want_port)
+elif want_port_pos is not None:
+    ver, port = want_ver, want_port_pos
     desktop = ansys.aedt.core.Desktop(
         new_desktop=False,
         version=ver,
@@ -895,39 +979,67 @@ elif want_port is not None:
     )
     pid = int(desktop.odesktop.GetProcessID())
 else:
-    found = None
-    for ver in (want_ver, "2026.1", "2025.2", "2025.1", "2027.1"):
-        try:
-            sess = active_sessions(version=ver)
-        except Exception:
-            sess = {}
-        if sess:
-            if want_pid is not None:
-                if int(want_pid) in sess:
-                    found = (ver, int(sess[int(want_pid)]), int(want_pid))
-                    break
-                for spid, sport in sess.items():
-                    if int(spid) == int(want_pid):
-                        found = (ver, int(sport), int(spid))
-                        break
-                if found is not None:
-                    break
-            else:
-                spid, sport = next(iter(sess.items()))
-                found = (ver, int(sport), int(spid))
-                break
-    if found is None:
-        if want_pid is not None:
-            raise RuntimeError(f"Requested AEDT session PID {want_pid} is not active")
-        raise RuntimeError("No live AEDT gRPC session is available")
-    ver, port, pid = found
-    desktop = ansys.aedt.core.Desktop(
-        new_desktop=False,
-        version=ver,
-        port=port,
-        aedt_process_id=pid,
-        close_on_exit=False,
-    )
+    all_sessions = _discover_all_sessions()
+    if want_pid is not None:
+        pid = int(want_pid)
+        if pid not in all_sessions:
+            raise RuntimeError(f"Requested AEDT session PID {pid} is not active")
+        ver, sport = all_sessions[pid]
+        if sport > 0:
+            port = sport
+            desktop = ansys.aedt.core.Desktop(
+                new_desktop=False,
+                version=ver,
+                port=port,
+                aedt_process_id=pid,
+                close_on_exit=False,
+            )
+            actual_pid = int(desktop.odesktop.GetProcessID())
+            if actual_pid != pid:
+                with contextlib.suppress(Exception):
+                    desktop.release_desktop(close_projects=False, close_on_exit=False)
+                raise RuntimeError(
+                    f"Requested AEDT session PID {pid} on port {port} "
+                    f"does not match attached PID {actual_pid}"
+                )
+        else:
+            com_pids = sorted(p for p, (_, sp) in all_sessions.items() if sp <= 0)
+            if len(com_pids) > 1:
+                raise RuntimeError(
+                    f"ambiguous_session: Multiple Windows COM AEDT instances active ({com_pids}); "
+                    "multi-instance COM binding is unsupported. Restart AEDT with -grpcsrv <port> "
+                    "(e.g. ansysedt.exe -grpcsrv 50051) and click Copy for AI again."
+                )
+            port = None
+            transport = "com"
+            desktop = _attach_com(ver, pid)
+    else:
+        if not all_sessions:
+            raise RuntimeError("No live AEDT session is available")
+        if len(all_sessions) > 1:
+            summary = ", ".join(
+                f"pid={p}:{'grpc:' + str(sp) if sp > 0 else 'com'}"
+                for p, (_, sp) in sorted(all_sessions.items())
+            )
+            raise RuntimeError(
+                f"ambiguous_session: Multiple live AEDT sessions detected ({summary}); "
+                "refusing to pick an arbitrary window. Click Copy for AI in the target AEDT "
+                "session or supply explicit session pid/port."
+            )
+        pid, (ver, sport) = next(iter(all_sessions.items()))
+        if sport > 0:
+            port = sport
+            desktop = ansys.aedt.core.Desktop(
+                new_desktop=False,
+                version=ver,
+                port=port,
+                aedt_process_id=pid,
+                close_on_exit=False,
+            )
+        else:
+            port = None
+            transport = "com"
+            desktop = _attach_com(ver, pid)
 
 class _InspectApi:
     def __init__(self, app, desktop, pyaedt, reason=None):
@@ -966,6 +1078,7 @@ def _run_user_code(source, api, ctx):
 started = time.monotonic()
 try:
     action = req.get("action") or "inspect"
+    req_scope = str(req.get("scope") or "")
     raw_projs = desktop.project_list() if callable(desktop.project_list) else desktop.project_list
     open_projs = [str(p) for p in list(raw_projs or [])]
     cv = str(req.get("cellview") or "")
@@ -981,13 +1094,23 @@ try:
         )
     if not proj_name:
         proj_name = open_projs[0] if open_projs else ""
-    if proj_name and not design_name:
-        raw_designs = (
-            desktop.design_list(proj_name)
-            if callable(desktop.design_list)
-            else desktop.design_list
-        )
-        designs = list(raw_designs or [])
+    designs = []
+    if proj_name:
+        with contextlib.suppress(Exception):
+            raw_designs = (
+                desktop.design_list(proj_name)
+                if callable(desktop.design_list)
+                else desktop.design_list
+            )
+            designs = [str(d) for d in list(raw_designs or [])]
+    if (
+        design_name
+        and design_name == proj_name
+        and design_name not in designs
+        and req_scope in {"project", "branch"}
+    ):
+        design_name = ""
+    if proj_name and not design_name and req_scope != "project":
         design_name = designs[0] if designs else ""
     app = None
     attach_reason = None
@@ -998,6 +1121,8 @@ try:
             attach_reason = f"Failed to attach PyAEDT to {proj_name}:{design_name}: {exc}"
             if action in {"inspect", "live_patch"}:
                 raise RuntimeError(attach_reason) from exc
+    elif req_scope == "project" and proj_name:
+        attach_reason = f"Project-scoped context for {proj_name!r}; use api.desktop / api.odesktop"
     elif action in {"inspect", "live_patch"}:
         raise RuntimeError(
             f"Could not resolve open AEDT project/design "
@@ -1148,7 +1273,7 @@ try:
                             vars_out[str(vname)] = str(vm[vname].expression)
         out = {
             "ok": True,
-            "session": {"pid": pid, "port": port, "version": ver},
+            "session": {"pid": pid, "port": port, "transport": transport, "version": ver},
             "design_manifest": {
                 "open_projects": open_projs,
                 "project": proj_name,
@@ -1180,6 +1305,7 @@ try:
             "source_cellview": src_cv,
             "selection": req.get("selection") or [],
             "branch_items": req.get("branch_items") or [],
+            "branch_item_unresolved": req.get("branch_item_unresolved"),
             "scope": req.get("scope"),
             "mode": action,
         }
@@ -1212,7 +1338,7 @@ try:
                 raise RuntimeError(f"AEDT live validation failed: {val_res}")
         out = {
             "ok": True,
-            "session": {"pid": pid, "port": port, "version": ver},
+            "session": {"pid": pid, "port": port, "transport": transport, "version": ver},
             "project": proj_name,
             "design": design_name,
             "source_design": source_design,
@@ -1227,12 +1353,13 @@ try:
     open(res_path, "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False))
 finally:
     with contextlib.suppress(Exception):
-        desktop.release_desktop(close_projects=False, close_desktop=False)
+        desktop.release_desktop(close_projects=False, close_on_exit=False)
 """
         payload = {
             "version": version,
             "session_pid": session_coords["pid"],
             "session_port": session_coords["port"],
+            "session_transport": session_coords.get("transport"),
             **req_payload,
         }
         with tempfile.TemporaryDirectory(prefix="aedt-live-") as tmpdir:
@@ -1252,6 +1379,8 @@ finally:
             if proc.returncode != 0 or not res_file.is_file():
                 err_tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
                 action_name = req_payload.get("action", "inspect")
+                if "ambiguous_session:" in err_tail:
+                    raise ExecutionError("ambiguous_session", err_tail)
                 raise RuntimeError(f"AEDT {action_name} failed (rc={proc.returncode}): {err_tail}")
             return json.loads(res_file.read_text(encoding="utf-8"))
 
@@ -1543,6 +1672,7 @@ finally:
                 "cellview": cv,
                 "selection": target.get("selection") or [],
                 "branch_items": target.get("branch_items") or [],
+                "branch_item_unresolved": target.get("branch_item_unresolved"),
                 "scope": target.get("scope"),
                 "code": code,
             },
@@ -1576,6 +1706,7 @@ finally:
                 "branch_name": branch_name,
                 "selection": target.get("selection") or [],
                 "branch_items": target.get("branch_items") or [],
+                "branch_item_unresolved": target.get("branch_item_unresolved"),
                 "scope": target.get("scope"),
                 "code": code,
                 "validate_code": validate_code,

@@ -85,6 +85,7 @@ def _setup(args: argparse.Namespace) -> dict[str, Any]:
             port=args.port,
             process_id=args.process_id,
             profile_id=args.profile,
+            aedt_root=root,
         )
     return {
         "status": "ready"
@@ -153,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = commands.add_parser("doctor")
     doctor.add_argument("--repair", action="store_true")
     doctor.add_argument("--personal-lib", type=Path)
+    doctor.add_argument("--aedt-root", type=Path)
     doctor.add_argument("--version")
     doctor.add_argument("--port", type=int)
     doctor.add_argument("--process-id", type=int)
@@ -254,6 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
         item = context_addin_sub.add_parser(action)
         item.add_argument("--personal-lib", type=Path)
         if action == "install":
+            item.add_argument("--aedt-root", type=Path)
+            item.add_argument("--version")
+            item.add_argument("--port", type=int)
+            item.add_argument("--process-id", type=int)
+        elif action == "uninstall":
             item.add_argument("--version")
             item.add_argument("--port", type=int)
             item.add_argument("--process-id", type=int)
@@ -275,12 +282,18 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 port=args.port,
                 process_id=args.process_id,
                 profile_id=args.profile,
+                aedt_root=args.aedt_root,
             )
         if args.context_addin_command == "status":
             return status(args.personal_lib)
         if args.context_addin_command == "refresh":
             return refresh(version=args.version, port=args.port, process_id=args.process_id)
-        return uninstall(args.personal_lib)
+        return uninstall(
+            args.personal_lib,
+            version=args.version,
+            port=args.port,
+            process_id=args.process_id,
+        )
 
     if args.command == "runtime":
         from .runtime_adapter import (
@@ -329,6 +342,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
 
             if (
                 args.personal_lib
+                or args.aedt_root
                 or args.port
                 or args.process_id
                 or not load_config().get("context_addins")
@@ -339,6 +353,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
                     port=args.port,
                     process_id=args.process_id,
                     profile_id=args.profile,
+                    aedt_root=args.aedt_root,
                 )
             else:
                 reconcile_configured(args.profile)

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>在 Ansys AEDT 内右键点击 <em>Copy for AI</em>（约 15–50 ms，零弹窗），粘贴一条紧凑 <code>eda://c/…</code> 短链接，即可精确绑定会话只读检查、可撤销微调，或直接原位 / 按需隔离运行独立 3D HFSS 与 HFSS 3D Layout 电磁仿真。</strong>
+  <strong>在 Ansys AEDT 内点击 <em>Copy for AI</em>（Project Manager 右键菜单或 Automation 按钮，约 15–50 ms，零弹窗），粘贴一条紧凑 <code>eda://c/…</code> 短链接，即可精确绑定会话只读检查、可撤销微调，或直接原位 / 按需隔离运行独立 3D HFSS 与 HFSS 3D Layout 电磁仿真。</strong>
 </p>
 
 <p align="center">
@@ -30,13 +30,13 @@
 
 ```mermaid
 flowchart LR
-    A["1. 在 HFSS / 3D Layout 中选中目标\n右键点击 Copy for AI (15-50 ms)"] -->|"IronPython 极速落盘 JSON +\n[HFSS@host · Design · Port1](eda://c/9b4e10)"| B["2. 在任意 AI 对话框粘贴或 @\n远程 HFSS 与本地 ADS 自由混排"]
+    A["1. 在 HFSS / 3D Layout 中选中目标\n点击 Copy for AI (Automation / 树右键, 15-50 ms)"] -->|"IronPython 极速落盘 JSON +\n[HFSS@host · Design · Port1](eda://c/9b4e10)"| B["2. 在任意 AI 对话框粘贴或 @\n远程 HFSS 与本地 ADS 自由混排"]
     B -->|"Protocol v2\n快通道 + 执行通道"| C["3. 精确 (pid, port) 与副本求解\neda.inspect / eda.live_patch / eda.copy_solve"]
     C --> D["独立 3D .aedt 与 .aedt+.aedb\n实时 .prof 进度 + 进程树取消\n宿主机本地同版本 AEDT 文档"]
 ```
 
-- **IronPython 优先极速 `Copy for AI`（约 15–50 ms）**：点击时零 `ansys.aedt.core` 冷导入、零 `.aedb` 全量哈希（仅 stat `mtime`/`size` 修订校验）、零模态弹窗；右键 Project Manager 树 `/Item` 节点时直接捕获 `branch_items` 子项列表 JSON。
-- **单一 Automation 按钮 + 受保护右键菜单**：增量克隆 HFSS / HFSS 3D Layout `RightClickMenu.xml`，内置 AEDT **100 条自定义菜单上限守卫**，升级时自动剪除旧弹窗后台与多余旧按钮。
+- **IronPython 优先极速 `Copy for AI`（约 15–50 ms）**：点击时零 `ansys.aedt.core` 冷导入、零 `.aedb` 全量哈希（仅 stat `mtime`/`size` 修订校验）、零模态弹窗且绝不切换当前视图；画布几何/面/边选区通过 **Automation 标签页按钮**复制，右键 Project Manager 树 `/Item` 节点时在 Windows 下可通过 UI Automation 识别聚焦项，否则返回所属分支的 `branch_items` 并显式标记 `branch_item_unresolved: true`。
+- **单一 Automation 按钮 + 受保护右键菜单**：增量克隆 `RightClickMenu.xml`（启用 `<UseProjectWindowSelectionContext>true</UseProjectWindowSelectionContext>`，覆盖 HFSS、HFSS 3D Layout、Circuit、Maxwell、Q3D 与 Icepak），内置 AEDT **100 条自定义菜单上限守卫**、支持 `--aedt-root` 离线安装与只读目录优雅降级，升级时自动剪除旧弹窗后台与多余旧按钮。
 - **全客户端丝滑兼容（零后台双格式剪贴板）**：默认复制 `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)` 并在 Windows 上同步写入安全回退伴随 `CF_HTML`（可用 `EDA_COPY_HTML=0` 关闭，支持 `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at`）。**Codex Desktop & VS Code** 将本机 AEDT/`/ui` `Ctrl+V` 与 **`@` → `EDA Bridge Runtime`** 直接转为可点击原生卡片；**DeepSeek Harness** 将 **`@`** 与 **`Ctrl+V` 粘贴**全场景秒变蓝色胶囊；**Claude / Gemini / OpenCode / VS Code Chat** 自动发现实时 **MCP Resources**。
 
 ---
