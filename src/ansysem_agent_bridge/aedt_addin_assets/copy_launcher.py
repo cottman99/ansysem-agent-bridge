@@ -53,26 +53,68 @@ def _report_failure(desktop, phase, error, started, capture_ms):
         pass
 
 
-def _spawn_detached(command, env):
-    if os.name == "nt" and sys.platform == "cli":
-        # IronPython 2.7 subprocess rejects creationflags; start through .NET instead.
-        import subprocess
+def _quote_dotnet_args(args):
+    """Quote arguments for ProcessStartInfo (Windows CommandLineToArgvW rules)."""
+    parts = []
+    for arg in args:
+        if arg and not any(ch in arg for ch in ' \t"'):
+            parts.append(arg)
+            continue
+        buf = ['"']
+        slashes = 0
+        for ch in arg:
+            if ch == "\\":
+                slashes += 1
+            elif ch == '"':
+                buf.append("\\" * (slashes * 2 + 1) + '"')
+                slashes = 0
+            else:
+                buf.append("\\" * slashes + ch)
+                slashes = 0
+        buf.append("\\" * (slashes * 2) + '"')
+        parts.append("".join(buf))
+    return " ".join(parts)
 
+
+_DROPPED_ENV = ("LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "TKPATH")
+
+
+def _spawn_detached(command, env):
+    """Start the worker without waiting for it; AEDT returns to the user at once."""
+    if sys.platform == "cli":
+        # AEDT IronPython on Windows and Linux: subprocess(dotnet) can crash the CLR on
+        # Unicode or reject creationflags, so start through .NET directly.
         from System.Diagnostics import Process, ProcessStartInfo
 
-        info = ProcessStartInfo(command[0], subprocess.list2cmdline(command[1:]))
+        info = ProcessStartInfo(command[0], _quote_dotnet_args(command[1:]))
         info.UseShellExecute = False
         info.CreateNoWindow = True
+        variables = info.EnvironmentVariables
         for name, value in env.items():
-            info.EnvironmentVariables[name] = value
-        Process.Start(info)
+            variables[name] = value
+        if os.name == "posix":
+            info.WorkingDirectory = tempfile.gettempdir()
+            for name in _DROPPED_ENV:
+                if variables.ContainsKey(name):
+                    variables.Remove(name)
+        process = Process()
+        process.StartInfo = info
+        try:
+            process.Start()
+        finally:
+            try:  # noqa: SIM105 -- contextlib.suppress is unavailable in AEDT IronPython.
+                process.Dispose()  # Releases the handle only; the worker keeps running.
+            except Exception:
+                pass
         return
-    if os.name == "posix":
-        import subprocessdotnet as subprocess
-    else:
-        import subprocess
+    import subprocess
+
     kwargs = {"env": env}
-    if os.name == "nt":
+    if os.name == "posix":
+        kwargs["cwd"] = tempfile.gettempdir()
+        for name in _DROPPED_ENV:
+            env.pop(name, None)
+    else:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     subprocess.Popen(command, **kwargs)
 
@@ -99,9 +141,7 @@ def run_copy_for_ai(desktop, bridge_python, scope):
         env = dict(os.environ)
         env["ANSYSEM_COPY_T0"] = repr(started)
         env["ANSYSEM_COPY_CAPTURE_MS"] = repr(capture_ms)
-        if os.name == "posix":
-            for name in ("LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "TKPATH"):
-                env.pop(name, None)
+        env["ANSYSEM_CONTEXT_BOOTSTRAPPED"] = "1"
         command = [
             bridge_python,
             "-m",

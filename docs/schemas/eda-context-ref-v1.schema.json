@@ -47,7 +47,8 @@
         "port": { "type": ["integer", "null"] },
         "transport": { "enum": ["grpc", "com"] },
         "display": { "type": ["string", "null"] },
-        "session_id": { "type": ["string", "null"] }
+        "session_id": { "type": ["string", "null"] },
+        "project_name": { "type": "string", "minLength": 1 }
       }
     },
     "selection": {

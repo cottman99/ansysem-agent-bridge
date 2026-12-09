@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import avoid_home_cwd_for_pyaedt as _avoid_home_cwd_for_pyaedt
+
 PANEL = "Panel_PyAEDT_Installer"
 LEGACY_PANEL = "Panel_EDA_Agent"
 LEGACY_SHARED_PANEL = "Panel_PyAEDT_Extensions"
@@ -138,6 +140,7 @@ def _remember(root: Path, profile_id: str | None) -> None:
 
 
 def _connect_desktop(*, version: str, port: int, process_id: int):
+    _avoid_home_cwd_for_pyaedt()
     import ansys.aedt.core
 
     return ansys.aedt.core.Desktop(
@@ -181,6 +184,7 @@ def _fast_copy_launcher_source(*, bridge_python: str, scope: str = "auto") -> st
 
 
 def _pyaedt_icon() -> Path:
+    _avoid_home_cwd_for_pyaedt()
     import ansys.aedt.core.extensions
 
     icon = Path(ansys.aedt.core.extensions.__file__).parent / "images" / "large" / "pyansys.png"
@@ -226,6 +230,9 @@ def install(
         value is not None for value in live_args
     ):
         raise ValueError("version, port, and process_id must be provided together")
+    resolved_personal_lib = Path(personal_lib).expanduser().resolve() if personal_lib else None
+    resolved_aedt_root = Path(aedt_root).expanduser().resolve() if aedt_root is not None else None
+    _avoid_home_cwd_for_pyaedt()
     try:
         from ansys.aedt.core.extensions.customize_automation_tab import add_script_to_menu
     except ImportError as exc:
@@ -235,13 +242,13 @@ def install(
         desktop = _connect_desktop(version=str(version), port=int(port), process_id=int(process_id))
     try:
         root = (
-            Path(personal_lib).expanduser().resolve()
-            if personal_lib
+            resolved_personal_lib
+            if resolved_personal_lib is not None
             else _live_personal_lib(desktop)
             if desktop
             else _configured_personal_lib(profile_id)
         )
-        if desktop and personal_lib and root != _live_personal_lib(desktop):
+        if desktop and resolved_personal_lib is not None and root != _live_personal_lib(desktop):
             raise ValueError(
                 f"Explicit PersonalLib {root} does not match live AEDT PersonalLib "
                 f"{_live_personal_lib(desktop)}"
@@ -293,7 +300,7 @@ def install(
             desktop=desktop,
             registration=previous_manifest.get("right_click"),
             backup=backup,
-            aedt_root=aedt_root,
+            aedt_root=resolved_aedt_root,
         )
         pruned = _prune_stale_artifacts(project)
         if desktop:

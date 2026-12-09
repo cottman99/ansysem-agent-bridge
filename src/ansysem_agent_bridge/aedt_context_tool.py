@@ -11,7 +11,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
 from contextlib import suppress
@@ -19,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import agent_home, load_config
+from .config import agent_home, avoid_home_cwd_for_pyaedt, load_config
 
 # Wall-clock time this process reached Python, to split AEDT-side and process start-up time.
 _PROCESS_STARTED_AT = time.time()
@@ -347,9 +346,11 @@ def build_context_ref(
         scope = "design"
 
     project_path = str(identity.get("project") or "")
-    project_name = str(
-        identity.get("project_name") or (Path(project_path).stem if project_path else "AEDT")
-    )
+    raw_session = identity.get("session") if isinstance(identity.get("session"), dict) else {}
+    raw_project_name = str(
+        identity.get("project_name") or raw_session.get("project_name") or ""
+    ).strip()
+    project_name = raw_project_name or (Path(project_path).stem if project_path else "AEDT")
     design_name = str(identity.get("design") or "").strip()
     design_or_cellview = "" if (scope == "project" or not design_name) else design_name
 
@@ -362,7 +363,6 @@ def build_context_ref(
         editor_val = raw_sel.get("editor")
     editor = str(editor_val) if editor_val else None
 
-    raw_session = identity.get("session") if isinstance(identity.get("session"), dict) else {}
     pid = raw_session.get("pid", identity.get("process_id"))
     raw_port = raw_session.get("port", identity.get("port"))
     port = int(raw_port) if (raw_port is not None and int(raw_port) > 0) else None
@@ -381,6 +381,9 @@ def build_context_ref(
         session["transport"] = str(raw_transport)
     elif pid is not None and port is None:
         session["transport"] = "com"
+    raw_sess_project = str(raw_session.get("project_name") or "").strip()
+    if (not project_path and raw_project_name) or raw_sess_project:
+        session["project_name"] = raw_project_name or raw_sess_project
 
     display_target = project_name if scope == "project" else (design_name or project_name)
     if scope == "selection" and selection_list:
@@ -572,6 +575,7 @@ def _desktop_identity(
     ):
         raise RuntimeError("Run this action from the exact AEDT session's menu or Automation tab.")
 
+    avoid_home_cwd_for_pyaedt()
     import ansys.aedt.core
     from ansys.aedt.core.extensions.misc import get_aedt_version, get_port, get_process_id
 
@@ -833,12 +837,25 @@ def _log_copy_outcome(error: BaseException | None = None) -> None:
             stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def _prepare_button_process(action: str) -> None:
+def _prepare_button_process(
+    action: str,
+    *,
+    snapshot_file: str | Path | None = None,
+    delete_snapshot: bool = False,
+) -> None:
     """Use the registered Python profile when invoked via PyAEDT's fallback launcher."""
     if os.environ.get("ANSYSEM_CONTEXT_BOOTSTRAPPED") == "1":
         if os.environ.get("ANSYSEM_CONTEXT_DISPLAY"):
             os.environ["DISPLAY"] = os.environ["ANSYSEM_CONTEXT_DISPLAY"]
         return
+    resolved_snapshot = (
+        Path(snapshot_file).expanduser().resolve() if snapshot_file is not None else None
+    )
+    forwarded = [action]
+    if resolved_snapshot is not None:
+        forwarded.extend(["--snapshot-file", str(resolved_snapshot)])
+    if delete_snapshot:
+        forwarded.append("--delete-snapshot")
     config = load_config()
     personal_lib = os.environ.get("PYAEDT_PERSONAL_LIB")
     records = [
@@ -848,9 +865,7 @@ def _prepare_button_process(action: str) -> None:
     ]
     profile = records[0].get("profile") if len(records) == 1 else config.get("default_profile")
     if os.name != "nt":
-        with suppress(OSError):
-            if Path.cwd() == Path.home():
-                os.chdir(tempfile.gettempdir())
+        avoid_home_cwd_for_pyaedt()
         if os.environ.get("DISPLAY"):
             os.environ["ANSYSEM_CONTEXT_DISPLAY"] = os.environ["DISPLAY"]
         for name in ("TCL_LIBRARY", "TK_LIBRARY", "TKPATH"):
@@ -864,9 +879,9 @@ def _prepare_button_process(action: str) -> None:
 
         os.environ["ANSYSEM_CONTEXT_PROFILE"] = profile
         os.environ.pop("ANSYSEM_ACTIVE_PROFILE", None)
-        ensure_profile_process(profile, [action], module="ansysem_agent_bridge.aedt_context_tool")
+        ensure_profile_process(profile, forwarded, module="ansysem_agent_bridge.aedt_context_tool")
     else:
-        arguments = [sys.executable, "-m", "ansysem_agent_bridge.aedt_context_tool", action]
+        arguments = [sys.executable, "-m", "ansysem_agent_bridge.aedt_context_tool", *forwarded]
         if os.name == "nt":
             raise SystemExit(subprocess.call(arguments, creationflags=subprocess.CREATE_NO_WINDOW))
         os.execve(sys.executable, arguments, os.environ.copy())
@@ -880,18 +895,25 @@ def main(
     delete_snapshot: bool = False,
 ) -> dict[str, Any]:
     _COPY_STAGES.clear()
+    resolved_snapshot = (
+        Path(snapshot_file).expanduser().resolve() if snapshot_file is not None else None
+    )
     if bootstrapped:
         os.environ["ANSYSEM_CONTEXT_BOOTSTRAPPED"] = "1"
     try:
-        _prepare_button_process(action)
+        _prepare_button_process(
+            action,
+            snapshot_file=resolved_snapshot,
+            delete_snapshot=delete_snapshot,
+        )
         if action != "copy":
             raise ValueError(f"unsupported context action: {action}")
         try:
-            record = capture_context(snapshot_file=snapshot_file)
+            record = capture_context(snapshot_file=resolved_snapshot)
         finally:
-            if delete_snapshot and snapshot_file is not None:
+            if delete_snapshot and resolved_snapshot is not None:
                 with suppress(OSError):
-                    Path(snapshot_file).unlink(missing_ok=True)
+                    resolved_snapshot.unlink(missing_ok=True)
     except BaseException as exc:
         _log_copy_outcome(exc)
         raise

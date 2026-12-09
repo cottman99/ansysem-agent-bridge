@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
@@ -122,10 +121,7 @@ def test_native_failures_log_even_before_a_worker_starts(tmp_path, monkeypatch, 
         assert json.loads(Path(snapshot).read_text(encoding="utf-8")) == {"name": "天线"}
         raise OSError("worker executable unavailable")
 
-    if os.name == "posix":
-        monkeypatch.setitem(sys.modules, "subprocessdotnet", SimpleNamespace(Popen=fail_to_spawn))
-    else:
-        monkeypatch.setattr(subprocess, "Popen", fail_to_spawn)
+    monkeypatch.setattr(subprocess, "Popen", fail_to_spawn)
     messages = []
     desktop = SimpleNamespace(
         GetPersonalLibDirectory=lambda: str(tmp_path),

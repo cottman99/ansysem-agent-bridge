@@ -215,24 +215,35 @@ def install(
     if desktop:
         parent = Path(desktop.odesktop.GetExeDir()) / "config" / "UI" / "ElectronicsDesktop"
         current = str(desktop.odesktop.GetCustomMenuSet())
-    elif registration.get("directory"):
-        parent = Path(registration["directory"]).parent
-        current = str(registration.get("previous") or "Default")
     elif aedt_root is not None:
         resolved = _resolve_ui_parent(Path(aedt_root))
         if resolved is None:
             return {"status": "requires_live_session"}
         parent = resolved
-        current = "Default"
+        if (
+            registration.get("directory")
+            and Path(registration["directory"]).parent.resolve() == parent.resolve()
+        ):
+            current = str(registration.get("previous") or "Default")
+        else:
+            current = "Default"
+    elif registration.get("directory"):
+        parent = Path(registration["directory"]).parent
+        current = str(registration.get("previous") or "Default")
     else:
         return {"status": "requires_live_session"}
 
     name = "EDA Agent-" + hashlib.sha256(str(personal_lib).encode()).hexdigest()[:8]
     destination = parent / name
     marker = destination / MARKER
-    previous = str(registration.get("previous") or current)
+    same_parent = bool(
+        registration.get("directory")
+        and Path(registration["directory"]).parent.resolve() == parent.resolve()
+    )
+    previous = str(registration.get("previous") or current) if same_parent else current
     dest_existed = destination.exists()
     clone_base = not dest_existed or (desktop is not None and current != name)
+    saved: dict[str, Any] = {}
 
     if dest_existed:
         if not marker.is_file():
@@ -320,16 +331,55 @@ def install(
         (stage / MARKER).write_text(json.dumps(record, indent=2), encoding="utf-8")
 
         # Commit staged XML + MARKER into destination (handling read-only install dirs cleanly).
-        try:
-            destination.mkdir(parents=True, exist_ok=True)
-            for staged_file in stage.iterdir():
-                if staged_file.is_file():
-                    _write_atomic_bytes(destination / staged_file.name, staged_file.read_bytes())
-        except PermissionError as exc:
+        staged_files = sorted(
+            (p for p in stage.iterdir() if p.is_file()),
+            key=lambda p: (p.name == MARKER, p.name),
+        )
+        prior_files: dict[str, bytes | None] = {}
+        written_files: list[str] = []
+        if dest_existed:
+            for staged_file in staged_files:
+                dest_file = destination / staged_file.name
+                prior_files[staged_file.name] = (
+                    dest_file.read_bytes() if dest_file.is_file() else None
+                )
+
+        def _rollback_partial_commit() -> None:
             if not dest_existed:
                 with suppress(OSError):
                     shutil.rmtree(destination)
-            return {
+                return
+            for fname in reversed(written_files):
+                dest_file = destination / fname
+                prev_bytes = prior_files.get(fname)
+                if prev_bytes is not None:
+                    try:
+                        _write_atomic_bytes(dest_file, prev_bytes)
+                    except OSError:
+                        with suppress(OSError):
+                            dest_file.write_bytes(prev_bytes)
+                else:
+                    with suppress(OSError):
+                        dest_file.unlink(missing_ok=True)
+
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            for staged_file in staged_files:
+                _write_atomic_bytes(destination / staged_file.name, staged_file.read_bytes())
+                written_files.append(staged_file.name)
+        except PermissionError as exc:
+            _rollback_partial_commit()
+            preserved = (
+                {
+                    k: saved[k]
+                    for k in ("directory", "name", "previous", "personal_lib", "entries")
+                    if k in saved
+                }
+                if dest_existed
+                else {}
+            )
+            denied: dict[str, Any] = {
+                **preserved,
                 "status": "permission_denied",
                 "directory": str(destination),
                 "name": name,
@@ -342,10 +392,11 @@ def install(
                     "right-click Copy for AI; the Automation tab Copy for AI button is ready."
                 ),
             }
+            if dest_existed:
+                denied["existing_installation_preserved"] = True
+            return denied
         except Exception:
-            if not dest_existed:
-                with suppress(OSError):
-                    shutil.rmtree(destination)
+            _rollback_partial_commit()
             raise
 
     # Write PersonalLib menu scripts only after destination commit succeeded.
@@ -443,8 +494,6 @@ def status(registration: dict[str, Any] | None) -> dict[str, Any]:
 def uninstall(registration: dict[str, Any] | None, *, backup: Path, desktop=None) -> None:
     if not registration or not registration.get("directory"):
         return
-    if registration.get("status") == "permission_denied":
-        return
     directory = Path(registration["directory"]).resolve()
     marker = directory / MARKER
     if not marker.is_file():
@@ -459,12 +508,23 @@ def uninstall(registration: dict[str, Any] | None, *, backup: Path, desktop=None
     shutil.copytree(directory, backup / "right-click-menu", dirs_exist_ok=True)
     # Keep a valid named menu set for open AEDT sessions until their next UI
     # switch. Remove only our entries and prune empty <Context> shells.
+    ET.register_namespace("", NS)
+    ctx_tag = f"{{{NS}}}Context"
+    top_path = directory / TOP_MENU_FILE
+    if top_path.is_file():
+        top_root = ET.parse(top_path).getroot()
+        _remove_owned_top_menu(top_root)
+        _prune_empty_contexts(top_root)
+        if any(c.tag == ctx_tag for c in top_root):
+            ET.indent(top_root)
+            top_bytes = ET.tostring(top_root, encoding="utf-8", xml_declaration=True)
+            _write_atomic_bytes(top_path, top_bytes)
+        else:
+            top_path.unlink(missing_ok=True)
     xml_path = directory / "RightClickMenu.xml"
     if not xml_path.is_file():
         return
-    ET.register_namespace("", NS)
     root = ET.parse(xml_path).getroot()
-    ctx_tag = f"{{{NS}}}Context"
     for context in list(root):
         if context.tag != ctx_tag:
             continue
@@ -473,14 +533,17 @@ def uninstall(registration: dict[str, Any] | None, *, backup: Path, desktop=None
             if any(tag in script for tag in ("/EDA Agent Menus/", "/CopyAgentContext/Lib/menus/")):
                 context.remove(menu)
     _prune_empty_contexts(root)
+    remaining_contexts = [c for c in root if c.tag == ctx_tag]
+    if not remaining_contexts:
+        xml_path.unlink(missing_ok=True)
+        other_entries = [p for p in directory.iterdir() if p.name != MARKER]
+        if not other_entries:
+            marker.unlink(missing_ok=True)
+            with suppress(OSError):
+                directory.rmdir()
+        return
     ET.indent(root)
     xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     _write_atomic_bytes(xml_path, xml_bytes)
-    top_path = directory / TOP_MENU_FILE
-    if top_path.is_file():
-        top_root = ET.parse(top_path).getroot()
-        _remove_owned_top_menu(top_root)
-        top_bytes = ET.tostring(top_root, encoding="utf-8", xml_declaration=True)
-        _write_atomic_bytes(top_path, top_bytes)
     # Retain the ownership marker so a subsequent explicit install can safely
     # reuse this directory. The installer registration is removed separately.
