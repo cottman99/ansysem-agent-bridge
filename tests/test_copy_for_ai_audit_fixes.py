@@ -683,7 +683,7 @@ def test_p1_8_clipboard_retries_no_tkinter_fallback_linux_tools_and_bounded_wait
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _forbid_tk)
-    monkeypatch.setattr(aedt_context_tool.os, "name", "nt")
+    monkeypatch.setattr(aedt_context_tool, "_is_windows", lambda: True)
     monkeypatch.setattr(aedt_context_tool, "_copy_windows_clipboard", lambda *a, **kw: False)
 
     snap_file = tmp_path / "snap.json"
@@ -715,7 +715,7 @@ def test_p1_8_clipboard_retries_no_tkinter_fallback_linux_tools_and_bounded_wait
         return SimpleNamespace(returncode=0)
 
     with monkeypatch.context() as mp:
-        mp.setattr(aedt_context_tool.os, "name", "posix")
+        mp.setattr(aedt_context_tool, "_is_windows", lambda: False)
         mp.setattr(subprocess, "run", _fake_run)
         mp.setenv("WAYLAND_DISPLAY", "wayland-0")
         mp.delenv("DISPLAY", raising=False)

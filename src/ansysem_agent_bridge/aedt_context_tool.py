@@ -754,9 +754,13 @@ def _copy_posix_clipboard(text: str, *, html: str | None = None) -> None:
     )
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _copy_text(text: str) -> None:
     html = build_copy_html(text)
-    if os.name != "nt":
+    if not _is_windows():
         _copy_posix_clipboard(text, html=html)
         return
 
