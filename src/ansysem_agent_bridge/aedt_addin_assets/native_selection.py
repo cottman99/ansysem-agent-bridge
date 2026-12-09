@@ -92,7 +92,10 @@ def capture(odesktop, scope="auto"):
         identity["design_type"] = text_type(design.GetDesignType())
         identity["editor"] = _editor_name(design)
     if scope in ("auto", "canvas"):
-        editor = design.GetActiveEditor()
+        try:
+            editor = design.GetActiveEditor()
+        except AttributeError:
+            editor = None
         if editor is None or "GetSelections" not in dir(editor):
             dtype = text_type(design.GetDesignType())
             fallback_ed = "Layout" if "Layout" in dtype else "3D Modeler"

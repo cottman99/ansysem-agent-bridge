@@ -160,64 +160,10 @@ def _assets_root() -> Path:
     return Path(__file__).parent / "aedt_addin_assets"
 
 
-def _fast_copy_launcher_source(*, bridge_python: str) -> str:
-    """Direct IronPython Copy for AI launcher (~15-50 ms, zero PyAEDT import, zero popups).
-
-    AEDT only captures the selection; a detached CPython process stores the context and
-    writes the clipboard. AEDT does not wait for it, so the window never freezes while
-    that process starts. Stage timings and any failure go to ``logs/copy-for-ai.jsonl``.
-    """
-    return (
-        "# Fast Copy for AI launcher. Runs directly inside AEDT IronPython:\n"
-        "# zero PyAEDT import, zero gRPC reconnect, zero modal popups, no waiting.\n"
-        "import json\n"
-        "import os\n"
-        "import time\n"
-        "\n"
-        "_BRIDGE_PYTHON = " + repr(bridge_python) + "\n"
-        "\n"
-        "def _run_copy_for_ai():\n"
-        "    t0 = float(os.environ.get('ANSYSEM_COPY_T0') or time.time())\n"
-        "    capture_ms = os.environ.get('ANSYSEM_COPY_CAPTURE_MS')\n"
-        "    base = os.path.join(\n"
-        "        oDesktop.GetPersonalLibDirectory(), 'Toolkits', 'Project', 'CopyAgentContext'\n"
-        "    )\n"
-        "    captured = os.environ.get('ANSYSEM_CONTEXT_CAPTURE')\n"
-        "    if not captured:\n"
-        "        ns_file = os.path.join(base, 'Lib', 'native_selection.py')\n"
-        "        ns = {'__name__': 'eda_agent_native_selection'}\n"
-        "        with open(ns_file, 'r') as fh:\n"
-        "            exec(compile(fh.read(), ns_file, 'exec'), ns)\n"
-        "        identity = ns['capture'](oDesktop, 'auto')\n"
-        "        captured = json.dumps(identity, ensure_ascii=True)\n"
-        "        capture_ms = '%.1f' % ((time.time() - t0) * 1000.0)\n"
-        "    if os.name == 'posix':\n"
-        "        import subprocessdotnet as subprocess\n"
-        "    else:\n"
-        "        import subprocess\n"
-        "    env = dict(os.environ)\n"
-        "    env['ANSYSEM_CONTEXT_CAPTURE'] = captured\n"
-        "    env['ANSYSEM_CONTEXT_BOOTSTRAPPED'] = '1'\n"
-        "    env['ANSYSEM_COPY_T0'] = repr(t0)\n"
-        "    env['ANSYSEM_COPY_CAPTURE_MS'] = capture_ms or ''\n"
-        "    if os.name == 'posix':\n"
-        "        for key in ('LD_LIBRARY_PATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'TKPATH'):\n"
-        "            env.pop(key, None)\n"
-        "    cmd = [_BRIDGE_PYTHON, '-m', 'ansysem_agent_bridge.aedt_context_tool', 'copy']\n"
-        "    kwargs = {'env': env}\n"
-        "    if os.name == 'nt':\n"
-        "        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)\n"
-        "    # Detached: AEDT returns to the user at once; the child logs its own outcome.\n"
-        "    subprocess.Popen(cmd, **kwargs)\n"
-        "\n"
-        "try:\n"
-        "    _run_copy_for_ai()\n"
-        "except Exception as _exc:\n"
-        "    try:\n"
-        "        oDesktop.AddMessage('', '', 2, 'Copy for AI error: ' + str(_exc))\n"
-        "    except Exception:\n"
-        "        pass\n"
-    )
+def _fast_copy_launcher_source(*, bridge_python: str, scope: str = "auto") -> str:
+    """Embed a self-contained IronPython callback for the ribbon or one menu scope."""
+    source = (_assets_root() / "copy_launcher.py").read_text(encoding="utf-8")
+    return source + f"\nrun_copy_for_ai(oDesktop, {bridge_python!r}, {scope!r})\n"
 
 
 def _pyaedt_icon() -> Path:

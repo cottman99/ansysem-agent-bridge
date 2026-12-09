@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+from .context_addin import _fast_copy_launcher_source
 
 NS = "http://www.ansys.com/uiConfigMenu"
 MARKER = ".eda-agent-menu.json"
@@ -58,39 +61,7 @@ def contexts():
 
 
 def _launcher(scope: str) -> str:
-    # Capture inside AEDT before launching CPython: neither a changed focus nor
-    # slow process startup may silently replace the user's clicked target.
-    return """# Generated Copy for AI menu entry. Runs inside AEDT (IronPython).
-import json
-import os
-import time
-_eda_t0 = time.time()
-_eda_base = os.path.join(
-    oDesktop.GetPersonalLibDirectory(), "Toolkits", "Project", "CopyAgentContext")
-_eda_source = os.path.join(_eda_base, "Lib", "native_selection.py")
-_eda_ns = {"__name__": "eda_agent_native_selection"}
-with open(_eda_source) as _eda_stream:
-    exec(compile(_eda_stream.read(), _eda_source, "exec"), _eda_ns)
-_eda_snapshot = _eda_ns["capture"](oDesktop, SCOPE_PLACEHOLDER)
-_eda_json = json.dumps(_eda_snapshot, ensure_ascii=True)
-if len(_eda_json) > 24000:
-    raise RuntimeError("This selection is too large to copy. Select a smaller group of objects.")
-_eda_old = os.environ.get("ANSYSEM_CONTEXT_CAPTURE")
-os.environ["ANSYSEM_CONTEXT_CAPTURE"] = _eda_json
-os.environ["ANSYSEM_COPY_T0"] = repr(_eda_t0)
-os.environ["ANSYSEM_COPY_CAPTURE_MS"] = "%.1f" % ((time.time() - _eda_t0) * 1000.0)
-try:
-    _eda_launcher = os.path.join(_eda_base, "run_pyaedt_toolkit_script.py")
-    with open(_eda_launcher) as _eda_stream:
-        exec(compile(_eda_stream.read(), _eda_launcher, "exec"), globals())
-finally:
-    for _eda_key in ("ANSYSEM_COPY_T0", "ANSYSEM_COPY_CAPTURE_MS"):
-        os.environ.pop(_eda_key, None)
-    if _eda_old is None:
-        os.environ.pop("ANSYSEM_CONTEXT_CAPTURE", None)
-    else:
-        os.environ["ANSYSEM_CONTEXT_CAPTURE"] = _eda_old
-""".replace("SCOPE_PLACEHOLDER", repr(scope))
+    return _fast_copy_launcher_source(bridge_python=sys.executable, scope=scope)
 
 
 def _owned(menu) -> bool:
@@ -101,12 +72,10 @@ def _owned(menu) -> bool:
 def _remove_owned_top_menu(root) -> None:
     for context in root:
         for top in list(context.findall(f"{{{NS}}}TopMenu")):
-            for menu in list(top.findall(f"{{{NS}}}CustomMenu")):
-                if _owned(menu):
-                    top.remove(menu)
-            if top.findtext(f"{{{NS}}}MenuName") == TOP_MENU_LABEL and not top.findall(
-                f"{{{NS}}}CustomMenu"
-            ):
+            owned = [menu for menu in top.findall(f"{{{NS}}}CustomMenu") if _owned(menu)]
+            for menu in owned:
+                top.remove(menu)
+            if owned and len(top) == 1 and top.findtext(f"{{{NS}}}MenuName") == TOP_MENU_LABEL:
                 context.remove(top)
 
 
@@ -124,12 +93,21 @@ def _install_top_menu(destination: Path, script: str) -> dict[str, Any] | None:
     context = next((c for c in root if c.get("name") == TOP_MENU_CONTEXT), None)
     if context is None:
         context = ET.SubElement(root, f"{{{NS}}}Context", name=TOP_MENU_CONTEXT)
-    top = ET.SubElement(context, f"{{{NS}}}TopMenu")
-    ET.SubElement(top, f"{{{NS}}}MenuName").text = TOP_MENU_LABEL
-    menu = ET.SubElement(top, f"{{{NS}}}CustomMenu")
+    top = next(
+        (
+            m
+            for m in context.findall(f"{{{NS}}}TopMenu")
+            if m.findtext(f"{{{NS}}}MenuName") == TOP_MENU_LABEL
+        ),
+        None,
+    )
+    if top is None:
+        top = ET.SubElement(context, f"{{{NS}}}TopMenu", action="add")
+        ET.SubElement(top, f"{{{NS}}}MenuName").text = TOP_MENU_LABEL
+    menu = ET.SubElement(top, f"{{{NS}}}CustomMenu", action="add")
     ET.SubElement(menu, f"{{{NS}}}MenuName").text = MENU_LABEL
     ET.SubElement(menu, f"{{{NS}}}ScriptPath").text = script
-    ET.SubElement(menu, f"{{{NS}}}ShowBitmap").text = "No"
+    ET.SubElement(menu, f"{{{NS}}}ShowBitMap").text = "No"
     ET.SubElement(menu, f"{{{NS}}}Accelerator").text = TOP_MENU_ACCELERATOR
     ET.indent(root)
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
@@ -243,6 +221,17 @@ def install(personal_lib: Path, *, desktop=None, registration=None, backup: Path
         if any("maximum number of custom menus" in str(m).lower() for m in messages):
             desktop.odesktop.SetCustomMenuSet(previous)
             raise RuntimeError("AEDT rejected menu entries because its custom-menu table is full")
+        rejected = next(
+            (
+                str(m)
+                for m in messages
+                if name in str(m) and "error found when processing ui config file" in str(m).lower()
+            ),
+            None,
+        )
+        if rejected:
+            desktop.odesktop.SetCustomMenuSet(previous)
+            raise RuntimeError(f"AEDT rejected the Agent menu XML: {rejected}")
     return {"status": "ready", **record, "activation_required": desktop is None}
 
 

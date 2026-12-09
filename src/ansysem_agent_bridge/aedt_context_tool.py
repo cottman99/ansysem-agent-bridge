@@ -626,13 +626,14 @@ def capture_context(
     identity = _desktop_identity(scope=scope)
     record = store_context(identity, host_tag=host_tag)
     stored = time.perf_counter()
+    _COPY_STAGES["store_ms"] = round((stored - started) * 1000.0, 1)
     if copy_to_clipboard:
-        _copy_text(format_copy_link(record["id"], record["label"]))
-    copied = time.perf_counter()
-    _COPY_STAGES.update(
-        store_ms=round((stored - started) * 1000.0, 1),
-        clipboard_ms=round((copied - stored) * 1000.0, 1),
-    )
+        try:
+            _copy_text(format_copy_link(record["id"], record["label"]))
+        finally:
+            _COPY_STAGES["clipboard_ms"] = round((time.perf_counter() - stored) * 1000.0, 1)
+    else:
+        _COPY_STAGES["clipboard_ms"] = 0.0
     return record
 
 
@@ -657,6 +658,7 @@ def _log_copy_outcome(error: BaseException | None = None) -> None:
         entry.update(_COPY_STAGES)
         entry["total_ms"] = round((time.time() - t0) * 1000.0, 1)
         if error is not None:
+            entry["phase"] = "clipboard" if "clipboard_ms" in _COPY_STAGES else "store"
             entry["error"] = f"{type(error).__name__}: {error}"
         logs = agent_home(ensure=True) / "logs"
         logs.mkdir(parents=True, exist_ok=True)
@@ -704,10 +706,11 @@ def _prepare_button_process(action: str) -> None:
 
 
 def main(action: str = "copy") -> dict[str, Any]:
-    _prepare_button_process(action)
-    if action != "copy":
-        raise ValueError(f"unsupported context action: {action}")
+    _COPY_STAGES.clear()
     try:
+        _prepare_button_process(action)
+        if action != "copy":
+            raise ValueError(f"unsupported context action: {action}")
         record = capture_context()
     except BaseException as exc:
         _log_copy_outcome(exc)
