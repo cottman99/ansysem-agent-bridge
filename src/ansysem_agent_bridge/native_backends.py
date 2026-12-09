@@ -32,7 +32,7 @@ class Backend:
             )
         kwargs: dict[str, Any] = {}
         if live and binding:
-            if binding.get("port") is not None:
+            if binding.get("port") is not None and int(binding["port"]) > 0:
                 kwargs["port"] = int(binding["port"])
             if binding.get("pid") is not None:
                 kwargs["aedt_process_id"] = int(binding["pid"])
@@ -65,7 +65,7 @@ class Backend:
                 )
             except Exception:
                 with suppress(Exception):
-                    desktop.release_desktop(close_projects=not live, close_desktop=not live)
+                    desktop.release_desktop(close_projects=not live, close_on_exit=not live)
                 raise
         elif self.runtime == "ansys.pyaedt.hfss":
             app = ansys.aedt.core.Hfss(
@@ -89,7 +89,10 @@ class Backend:
             )
 
         if live and binding:
-            actual_path = Path(str(app.project_path)) / (str(app.project_name) + ".aedt")
+            raw_proj_path = str(getattr(app, "project_path", "") or "").strip()
+            actual_path = (
+                Path(raw_proj_path) / (str(app.project_name) + ".aedt") if raw_proj_path else None
+            )
             want_design = selectors.get("design")
             if (
                 (
@@ -97,6 +100,7 @@ class Backend:
                     and int(app.odesktop.GetProcessID()) != int(binding["pid"])
                 )
                 or (want_design and str(app.design_name) != str(want_design))
+                or actual_path is None
                 or actual_path.resolve() != path.resolve()
             ):
                 self.close(app, mode=mode)
@@ -114,7 +118,11 @@ class Backend:
         if self.runtime == "ansys.pyedb":
             app.close()
         else:
-            app.release_desktop(close_projects=mode != "live", close_desktop=mode != "live")
+            close_flag = mode != "live"
+            try:
+                app.release_desktop(close_projects=close_flag, close_desktop=close_flag)
+            except TypeError:
+                app.release_desktop(close_projects=close_flag, close_on_exit=close_flag)
 
 
 BACKENDS = {

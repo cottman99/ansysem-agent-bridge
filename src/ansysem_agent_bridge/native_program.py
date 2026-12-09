@@ -65,9 +65,17 @@ def _record_session_pid(session_pids_file: Path, pid: int | None, project: Path)
     if int(pid) not in pids:
         pids.append(int(pid))
     payload = {"odesktop_pid": int(pid), "pids": pids, "project": str(project)}
-    tmp = session_pids_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(tmp, session_pids_file)
+    tmp = (
+        session_pids_file.parent
+        / f".{session_pids_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, session_pids_file)
+    finally:
+        with suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
 
 
 def _reap_session_pids(session_pids_file: Path, *, grace_seconds: float = 1.0) -> list[int]:
