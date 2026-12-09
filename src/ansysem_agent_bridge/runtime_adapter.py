@@ -134,7 +134,10 @@ def _error_object(exc: Exception, *, recoverable: bool = False) -> dict[str, Any
             "message": str(facts.get("message") or str(exc))[:1000],
             "recoverable": recoverable,
             "details": {
-                k: v for k, v in facts.items() if k not in {"code", "message"} and v is not None
+                **(facts.get("evidence") or {}),
+                **{
+                    k: v for k, v in facts.items() if k not in {"code", "message"} and v is not None
+                },
             },
         }
     return {
@@ -434,7 +437,11 @@ class V2JobStore:
         with self.connection:
             job = self.get(job_id)
             if job["status"] not in {"queued", "running"}:
-                return job
+                return {
+                    **job,
+                    "cancelled": job["status"] == "cancelled",
+                    "cancellation_requested": self.cancellation_requested(job_id),
+                }
             self.connection.execute(
                 "INSERT OR IGNORE INTO v2_job_cancellations VALUES (?, ?, ?)",
                 (job_id, clean_reason, _utc_now()),
@@ -449,7 +456,13 @@ class V2JobStore:
                 "cancelled" if job["status"] == "queued" else "running",
                 {"event": "cancellation.requested", "reason": clean_reason},
             )
-        return self.get(job_id)
+        job = self.get(job_id)
+        return {
+            **job,
+            "status": "cancellation_requested" if job["status"] == "running" else job["status"],
+            "cancelled": job["status"] == "cancelled",
+            "cancellation_requested": True,
+        }
 
     def cancellation_requested(self, job_id: str) -> bool:
         return (
@@ -870,7 +883,7 @@ class AnsysBridgeAdapter:
         req_payload: dict[str, Any],
         wait_sec: int = 60,
     ) -> dict[str, Any]:
-        """Run a synchronous manifest, inspect, live_patch, or rollback action on live AEDT gRPC."""
+        """Run a synchronous manifest, inspect, or live_patch action on live AEDT gRPC."""
         want_version = target.get("eda_version") or target.get("version")
         inst = None
         try:
@@ -899,7 +912,7 @@ class AnsysBridgeAdapter:
             env["DISPLAY"] = str(session_coords["display"])
 
         runner = """
-import contextlib, io, json, os, re, sys, time
+import contextlib, hashlib, io, json, os, re, sys, time
 from pathlib import Path
 req_path, res_path = sys.argv[1], sys.argv[2]
 req = json.loads(open(req_path, encoding="utf-8").read())
@@ -1089,6 +1102,32 @@ def _run_user_code(source, api, ctx):
             res = raw_res if isinstance(raw_res, dict) else {"value": raw_res}
     return res, out_buf.getvalue(), err_buf.getvalue()
 
+def disk_snapshot(path):
+    try:
+        path = Path(path)
+        return (path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest())
+    except (OSError, ValueError, TypeError):
+        return None
+
+source_path = None
+before_disk = None
+mutation_started = False
+save_result = "not_saved"
+save_warning = None
+
+def observations():
+    after_disk = disk_snapshot(source_path)
+    return {
+        "save_policy": req.get("save_policy", "user_approval"),
+        "source_disk_state": (
+            "unknown" if before_disk is None or after_disk is None
+            else "unchanged" if before_disk == after_disk else "changed"
+        ),
+        "target_dirty": None,
+        "save_result": save_result,
+        **({"save_warning": save_warning} if save_warning else {}),
+    }
+
 started = time.monotonic()
 try:
     action = req.get("action") or "inspect"
@@ -1171,51 +1210,7 @@ try:
                     oproj = active_p
             if oproj is None and hasattr(odesktop, "SetActiveProject"):
                 oproj = odesktop.SetActiveProject(proj_name)
-    if action == "rollback":
-        rb_mode = req.get("rollback_mode")
-        if rb_mode == "aedt_undo":
-            undone = False
-            if app is not None and getattr(app, "odesign", None) is not None:
-                try:
-                    app.odesign.Undo()
-                    undone = True
-                except Exception:
-                    undone = False
-            if not undone:
-                oproj = desktop.odesktop.SetActiveProject(proj_name)
-                oproj.Undo()
-            out = {
-                "ok": True,
-                "rolled_back": True,
-                "rollback_mode": "aedt_undo",
-                "project": proj_name,
-                "design": design_name,
-                "detail": f"Undid last action on {proj_name}:{design_name}",
-                "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
-            }
-        elif rb_mode == "delete_branch":
-            branch_design = req.get("branch_name") or design_name
-            fallback = req.get("source_design")
-            if app is not None:
-                ok_del = app.delete_design(branch_design, fallback_design=fallback)
-            else:
-                oproj = desktop.odesktop.SetActiveProject(proj_name)
-                oproj.DeleteDesign(branch_design)
-                ok_del = True
-            if not ok_del:
-                raise RuntimeError(f"Failed to delete AEDT branch design {branch_design!r}")
-            out = {
-                "ok": True,
-                "rolled_back": True,
-                "rollback_mode": "delete_branch",
-                "project": proj_name,
-                "design": fallback or "",
-                "detail": f"Deleted branch design {branch_design!r} in {proj_name}",
-                "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
-            }
-        else:
-            raise RuntimeError(f"Unsupported AEDT live rollback_mode: {rb_mode!r}")
-    elif action == "manifest":
+    if action == "manifest":
         def _sweep_meta(sw):
             props = getattr(sw, "props", None)
             if not isinstance(props, dict):
@@ -1331,8 +1326,18 @@ try:
         }
     else:
         source_design = design_name
+        source_path = getattr(app, "project_file", None) if app is not None else None
+        source_path = source_path or want_ws
+        before_disk = disk_snapshot(source_path)
         branch_name = str(req.get("branch_name") or "").strip() or None
-        if action == "live_patch" and branch_name and app is not None:
+        if action == "live_patch" and branch_name:
+            if app is None:
+                raise RuntimeError("branch_name requires an attached source design")
+            if not designs:
+                raise RuntimeError("Cannot verify existing AEDT designs before branching")
+            if branch_name in designs:
+                raise RuntimeError(f"design_conflict: AEDT design {branch_name!r} already exists")
+            mutation_started = True
             ok_dup = app.duplicate_design(branch_name, save_after_duplicate=False)
             if not ok_dup:
                 raise RuntimeError(f"Failed to duplicate AEDT design as {branch_name!r}")
@@ -1355,6 +1360,7 @@ try:
             "scope": req.get("scope"),
             "mode": action,
         }
+        mutation_started = action == "live_patch"
         prog_res, stdout_text, stderr_text = _run_user_code(req["code"], api, ctx)
         val_res = None
         val_code = req.get("validate_code")
@@ -1375,13 +1381,37 @@ try:
                 )
             )
             if _val_failed:
-                if action == "live_patch":
-                    with contextlib.suppress(Exception):
-                        if branch_name and app is not None:
-                            app.delete_design(branch_name, fallback_design=source_design)
-                        elif app is not None and getattr(app, "odesign", None) is not None:
-                            app.odesign.Undo()
                 raise RuntimeError(f"AEDT live validation failed: {val_res}")
+        if action == "live_patch" and req.get("save_policy") == "auto_save":
+            current_designs = []
+            with contextlib.suppress(Exception):
+                raw = (
+                    desktop.design_list(proj_name)
+                    if callable(desktop.design_list) else desktop.design_list
+                )
+                current_designs = [str(d) for d in list(raw or [])]
+            if (
+                branch_name or designs != [source_design]
+                or current_designs != [source_design] or app is None
+            ):
+                save_warning = (
+                    "AEDT save_project() saves the entire project, including the source design "
+                    "and unsaved changes in other designs. Automatic saving is withheld for "
+                    "branch_name, multiple designs, or unknown project save scope."
+                )
+            else:
+                try:
+                    saved = app.save_project()
+                    save_result = "failed" if saved is False else "unknown"
+                    saved_disk = disk_snapshot(source_path)
+                    if (
+                        saved is not False and before_disk is not None
+                        and saved_disk is not None and saved_disk != before_disk
+                    ):
+                        save_result = "saved"
+                except Exception as exc:
+                    save_result = "failed"
+                    save_warning = f"AEDT project save failed: {exc}"
         out = {
             "ok": True,
             "session": {"pid": pid, "port": port, "transport": transport, "version": ver},
@@ -1396,6 +1426,19 @@ try:
             "validation_result": val_res,
             "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
         }
+    if action == "live_patch":
+        out.update(observations())
+    open(res_path, "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False))
+except Exception as exc:
+    if req.get("action") != "live_patch":
+        raise
+    out = {
+        "ok": False,
+        "error_code": "design_conflict" if "design_conflict:" in str(exc) else "execution_failed",
+        "error_message": str(exc),
+        "partial_mutation_possible": mutation_started,
+        **observations(),
+    }
     open(res_path, "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False))
 finally:
     with contextlib.suppress(Exception):
@@ -1429,7 +1472,18 @@ finally:
                 if "ambiguous_session:" in err_tail:
                     raise ExecutionError("ambiguous_session", err_tail)
                 raise RuntimeError(f"AEDT {action_name} failed (rc={proc.returncode}): {err_tail}")
-            return json.loads(res_file.read_text(encoding="utf-8"))
+            result = json.loads(res_file.read_text(encoding="utf-8"))
+            if result.get("ok") is False:
+                raise ExecutionError(
+                    result.get("error_code", "execution_failed"),
+                    result.get("error_message", "AEDT live patch failed"),
+                    evidence={
+                        k: v
+                        for k, v in result.items()
+                        if k not in {"ok", "error_code", "error_message"}
+                    },
+                )
+            return result
 
     # --- Docs root resolution helper ---
 
@@ -1546,13 +1600,18 @@ finally:
             "capabilities": {
                 "operations": sorted(CANONICAL_OPS),
                 "runtimes": sorted(BACKENDS),
-                "live_patch_rollback": ["aedt_undo", "delete_branch"],
+                "live_patch_rollback": [],
                 "copy_solve_detached": True,
             },
             "prompt_hint": (
                 "Ansys Electronics Desktop bridge (HFSS, HFSS 3D Layout, PyAEDT, PyEDB). "
                 "Default eda.run(mode='live') edits the active AEDT project directly "
-                "(single Undo or branch_name, no auto-save). "
+                "with optional branch_name isolation; programmatic rollback is retired. "
+                "save_policy defaults to user_approval; agent_decided also never auto-saves. "
+                "auto_save requires a confirmed single-design project without branching, "
+                "because AEDT saves the entire project. Read source_disk_state, target_dirty "
+                "(unknown/null), and save_result independently. Running cancellation returns "
+                "cancellation_requested until the worker confirms stopping. "
                 "Use mode='background' for zero-copy in-place solves or "
                 "mode='copy_solve' for bounded isolated copies. "
                 "Use context['helpers'].configure_discrete_sweep(...) and "
@@ -1742,6 +1801,9 @@ finally:
         target = self._hydrate_target(request.target)
         ws, cv = self._extract_workspace_and_cellview(target, request.payload)
         branch_name = str(request.payload.get("branch_name") or "").strip() or None
+        save_policy = request.payload.get("save_policy", "user_approval")
+        if save_policy not in {"user_approval", "agent_decided", "auto_save"}:
+            raise ValueError("Unsupported save_policy")
         validate_code = request.payload.get("validate_code")
         patch_id = str(request.payload.get("patch_id") or f"patch_{uuid.uuid4().hex[:10]}")
         wait_sec = int(request.payload.get("timeout_seconds") or request.timeout_seconds or 60)
@@ -1749,6 +1811,7 @@ finally:
             target=target,
             req_payload={
                 "action": "live_patch",
+                "save_policy": save_policy,
                 "workspace": ws,
                 "cellview": cv,
                 "branch_name": branch_name,
@@ -1761,16 +1824,9 @@ finally:
             },
             wait_sec=wait_sec,
         )
-        rb_mode = "delete_branch" if branch_name else "aedt_undo"
-        rb_scope = "atomic_branch" if branch_name else "single_undo_step"
-        rb_warning = (
-            None
-            if branch_name
-            else (
-                "AEDT rollback invokes odesign.Undo() once (pure edits are not auto-saved; "
-                "use a user backup or explicit branch_name to protect solved results)."
-            )
-        )
+        rb_mode = "unsupported"
+        rb_scope = "none"
+        rb_warning = "Programmatic rollback is retired; use native AEDT Undo or explicit isolation."
         coords = self._extract_session_coords(target, request.payload)
         live_sess = out.get("session") if isinstance(out.get("session"), dict) else {}
         patches = self._load_patches()
@@ -1803,6 +1859,16 @@ finally:
             "stdout": str(out.get("stdout") or ""),
             "result": out.get("program_result"),
         }
+        data.update(
+            {
+                "save_policy": save_policy,
+                "source_disk_state": out.get("source_disk_state", "unknown"),
+                "target_dirty": None,
+                "save_result": out.get("save_result", "unknown"),
+            }
+        )
+        if out.get("save_warning"):
+            data["save_warning"] = out["save_warning"]
         if rb_warning:
             data["rollback_warning"] = rb_warning
         if branch_name:
@@ -1810,38 +1876,11 @@ finally:
         return data
 
     def op_eda_rollback(self, request: RequestV2) -> dict[str, Any]:
-        patch_id = str(request.payload.get("patch_id") or "").strip()
-        if not patch_id:
-            raise ValueError("eda.rollback requires payload.patch_id")
-        patches = self._load_patches()
-        record = patches.get(patch_id)
-        if not record:
-            raise ValueError(f"AnsysEM patch {patch_id!r} has no recorded live rollback state.")
-        target = self._hydrate_target(request.target)
-        if not target.get("session") and isinstance(record.get("session"), dict):
-            target["session"] = dict(record["session"])
-        if not target.get("eda_version") and record.get("eda_version"):
-            target["eda_version"] = record["eda_version"]
-        out = self._aedt_live_subprocess(
-            target=target,
-            req_payload={
-                "action": "rollback",
-                "rollback_mode": record["rollback_mode"],
-                "cellview": record.get("cellview") or "",
-                "branch_name": record.get("branch_name"),
-                "source_design": record.get("source_design") or "",
-            },
-            wait_sec=int(request.timeout_seconds or 60),
+        raise ExecutionError(
+            "unsupported_operation",
+            "In-place programmatic rollback has been retired; "
+            "use native AEDT Undo or explicit branch_name / copy_solve isolation.",
         )
-        patches.pop(patch_id, None)
-        self._save_patches(patches)
-        self._invalidate_manifest_cache()
-        return {
-            "patch_id": patch_id,
-            "rolled_back": bool(out.get("rolled_back", True)),
-            "rollback_mode": out.get("rollback_mode") or record["rollback_mode"],
-            "detail": str(out.get("detail") or f"Rolled back {patch_id}"),
-        }
 
     def execute_copy_solve_sync(
         self,
@@ -2117,7 +2156,8 @@ class DurableAnsysService:
         return {
             "job_id": job["job_id"],
             "status": job["status"],
-            "cancelled": True,
+            "cancelled": job["cancelled"],
+            "cancellation_requested": job["cancellation_requested"],
         }
 
     def _submit_copy_solve(self, request: RequestV2, started: float) -> ResponseV2:

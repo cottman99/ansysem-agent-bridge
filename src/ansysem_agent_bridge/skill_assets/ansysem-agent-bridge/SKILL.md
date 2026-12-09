@@ -13,10 +13,17 @@ Use the 5 unified MCP tools exposed by `eda-bridge-runtime` directly (do not she
 2. `eda.docs`: query version-matched docs (`action="query"`), inspect installed PyAEDT/PyEDB source signatures (`action="symbol"`), read a doc excerpt (`action="get"`), or check readiness (`action="status"`).
 3. `eda.inspect`: run read-only official Python (`def run(api, ctx): ...` or `result = {...}`) against the exact live AEDT session pinned by the context ref.
 4. `eda.run`:
-   - `mode="live"` (default; alias `"live_patch"`): direct synchronous live AEDT edit against the active project with native `odesign.Undo()` and no implicit save from the bridge. Only pass `branch_name` when explicitly asked by the user.
+   - `mode="live"` (default; alias `"live_patch"`): direct synchronous live AEDT edit against the active project with `save_policy="user_approval"` by default. Programmatic rollback is retired; use native AEDT Undo or explicit isolation. Failed validation preserves the scene and reports `partial_mutation_possible=true`. Only pass `branch_name` when explicitly asked by the user.
    - `mode="background"`: detached zero-copy in-place solve directly against the active `.aedt` / `.aedb` with exported artifacts under `<agent_home>/runs/<patch_id>/artifacts` (note: native AEDT `Analyze` saves the project and updates `.aedtresults` on disk). Returns `job_id` and `patch_id` immediately.
    - `mode="copy_solve"`: explicit opt-in detached solve on a bounded isolated copy under `<agent_home>/isolated_runs/<patch_id>/` (auto-pruned max 3 copies unless explicit `stage_dir` is supplied; skips double AEDT launch when `validate_code` is omitted). Never auto-guess project/design branching—backup/isolation choices (including `$project_vars` and solved `.aedtresults`) belong to the user.
-5. `eda.job`: check progress (`action="status"`), wait (`action="wait"`), cancel (`action="cancel"`), or roll back a live patch (`action="rollback"`).
+5. `eda.job`: check progress (`action="status"`), wait (`action="wait"`), cancel (`action="cancel"`). Queued cancellation returns `status="cancelled", cancelled=true`. Running cancellation returns `status="cancellation_requested", cancelled=false, cancellation_requested=true`; job status remains `running` until the worker confirms stopping. Terminal results remain final. `action="rollback"` returns `unsupported_operation`.
+
+## Live save policy and observations
+
+- `user_approval` (default) and `agent_decided`: the wrapper never saves automatically.
+- `auto_save`: save only a confirmed single-design project without branching. AEDT `save_project()` saves the entire project, including source designs and other unsaved changes. A branch, multiple designs, or unknown save scope returns `save_result="not_saved"` and `save_warning`.
+- Existing `branch_name` is a conflict; choose a new name. Branching does not isolate project variables or project-level saving; use `copy_solve` for project isolation.
+- Read the independent fields: `source_disk_state` (`changed`, `unchanged`, `unknown`) compares `.aedt` mtime/hash; `target_dirty=null` means no reliable dirty-state observation; `save_result` (`saved`, `not_saved`, `failed`, `unknown`) reports wrapper saving. Native code and Analyze may write disk even when the wrapper does not save.
 
 ## Copy for AI Context Workflow
 

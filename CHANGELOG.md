@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0a2 - 2026-12-09
+
+- **Retire fragile in-place programmatic rollback**: Return explicit `unsupported_operation` on `eda.rollback` and preserve live state with `partial_mutation_possible=True` on validation failure instead of implicit single-step `odesign.Undo()`.
+- **3-mode `save_policy` with project-wide save scope guard**: Guard against silent `save_project()` on project-wide scopes, reporting `source_disk_state`, `target_dirty`, and `save_result`.
+- **Two-stage honest cancellation & `branch_name` conflict guard**: Distinguish `cancellation_requested` vs confirmed `cancelled`, protect terminal job states, conflict-fail on existing `branch_name`, and depend on `eda-bridge-runtime>=0.6.0a2,<0.7`.
+
 ## 0.6.0a1 - 2026-12-06
 
 - **Compatible with `eda-bridge-runtime` v0.6 (`>=0.5.0a5,<0.7`)**: Relax upper dependency bound from `<0.6` to `<0.7` so `ansysem-agent-bridge`, `ads-agent-bridge`, and `virtuoso-agent-bridge` co-install cleanly in one environment alongside `eda-bridge-runtime==0.6.0a1`.
