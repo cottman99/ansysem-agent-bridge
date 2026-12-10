@@ -39,9 +39,11 @@ def docs_status(root: str | Path) -> dict[str, Any]:
 
 def _iter_index_records(root: Path) -> Iterable[dict[str, Any]]:
     index_root = root / "retrieval" / "indexes"
-    topic = index_root / "topic_index.jsonl"
-    if topic.is_file():
-        with topic.open(encoding="utf-8") as stream:
+    for filename, kind in (("topic_index.jsonl", "topic"), ("symbol_index.jsonl", "symbol")):
+        path = index_root / filename
+        if not path.is_file():
+            continue
+        with path.open(encoding="utf-8") as stream:
             for line in stream:
                 line = line.strip()
                 if not line:
@@ -51,11 +53,12 @@ def _iter_index_records(root: Path) -> Iterable[dict[str, Any]]:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(item, dict):
-                    yield {"kind": "topic", **item}
+                    yield {"kind": kind, **item}
 
     for filename, kind in (
         ("document_index.json", "document"),
         ("filename_index.json", "filename"),
+        ("symbol_index.json", "symbol"),
     ):
         path = index_root / filename
         if not path.is_file():
@@ -119,47 +122,24 @@ def _source_ref(root: Path, path: Path | None) -> str | None:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
 
-def _content_matches(
-    root: Path,
-    terms: list[str],
-    *,
-    module: str | None,
-    limit: int,
-) -> list[dict[str, Any]]:
+def _content_matches(root, terms, *, module, limit, index):
     markdown = _markdown_root(root)
-    search_root = markdown / module if module and (markdown / module).is_dir() else markdown
-    matches: list[dict[str, Any]] = []
-    for candidate in sorted(search_root.rglob("*.md")):
+    prefix = None
+    if module and (markdown / module).is_dir():
+        prefix = (markdown / module).relative_to(root).as_posix() + "/"
+    matches = []
+    seen = set()
+    for i in index.matches(terms):
+        if i < len(index.records):
+            continue
+        item = index.lines[i - len(index.records)]
+        ref = item["source_ref"]
+        if ref in seen or (prefix and not ref.startswith(prefix)):
+            continue
+        seen.add(ref)
+        matches.append({**item, "score": 20 + 8 * sum(term in index.texts[i] for term in terms)})
         if len(matches) >= limit:
             break
-        try:
-            if candidate.stat().st_size > 32 * 1024 * 1024:
-                continue
-            with candidate.open(encoding="utf-8", errors="replace") as stream:
-                for line_number, line in enumerate(stream, 1):
-                    folded = line.casefold()
-                    hit_count = sum(term in folded for term in terms)
-                    if hit_count == 0:
-                        continue
-                    relative = candidate.resolve().relative_to(root.resolve()).as_posix()
-                    module_name = (
-                        candidate.relative_to(markdown).parts[0] if candidate != markdown else None
-                    )
-                    matches.append(
-                        {
-                            "score": 20 + 8 * hit_count,
-                            "kind": "content",
-                            "module": module_name,
-                            "title": candidate.stem,
-                            "source_ref": relative,
-                            "line": line_number,
-                            "snippet": line.strip()[:500],
-                            "validation_status": "local_source_match",
-                        }
-                    )
-                    break
-        except OSError:
-            continue
     return matches
 
 
@@ -170,27 +150,31 @@ def query_docs(
     module: str | None = None,
     limit: int = 6,
     version: str | None = None,
+    refresh: bool = False,
 ) -> dict[str, Any]:
-    from .docs_ingest import ensure_docs
+    from .docs_ingest import prepared_docs
+    from .docs_search import search_index
 
-    prepared = ensure_docs(root, version=version)
+    prepared = prepared_docs(root, version=version, refresh=refresh)
     path = Path(prepared.get("root", root)).expanduser().resolve()
-    status = docs_status(path)
-    if status["status"] != "ready":
+    if prepared.get("status") not in {"ready", "partial"}:
         return {**prepared, "results": [], "result_count": 0}
     terms = _terms(query)
     if not terms:
         raise ValueError("Documentation query must include searchable terms.")
 
     ranked: list[tuple[int, dict[str, Any]]] = []
-    for record in _iter_index_records(path):
+    index = search_index(path, version, prepared.get("fingerprint"), refresh=refresh)
+    for position in index.matches(terms):
+        if position >= len(index.records):
+            continue
+        record = index.records[position]
         if module and str(record.get("module") or "").casefold() != module.casefold():
             continue
-        text = _record_text(record).casefold()
+        text = index.texts[position]
         score = sum(8 if term in text else 0 for term in terms)
         if score == 0:
             continue
-        source = _candidate_path(path, record)
         title = (
             record.get("title")
             or record.get("document")
@@ -205,7 +189,7 @@ def query_docs(
                     "kind": record.get("kind"),
                     "module": record.get("module"),
                     "title": str(title or "unknown"),
-                    "source_ref": _source_ref(path, source),
+                    "source_ref": index.source_refs[position],
                     "source_kind": record.get("source_kind", "official_document"),
                     "source_version": record.get("source_version", version),
                     "source_sha256": record.get("source_sha256"),
@@ -219,7 +203,7 @@ def query_docs(
     results = [item for _, item in ranked[:bounded_limit]]
     if len(results) < bounded_limit:
         existing_refs = {item.get("source_ref") for item in results}
-        for item in _content_matches(path, terms, module=module, limit=bounded_limit):
+        for item in _content_matches(path, terms, module=module, limit=bounded_limit, index=index):
             if item.get("source_ref") in existing_refs:
                 continue
             results.append(item)

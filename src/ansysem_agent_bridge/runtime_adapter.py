@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -261,7 +263,10 @@ class V2JobStore:
                 result_json TEXT,
                 error_json TEXT,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                worker_pid INTEGER,
+                latest_progress_json TEXT,
+                last_cursor INTEGER DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS v2_job_events (
                 cursor INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -270,14 +275,83 @@ class V2JobStore:
                 status TEXT NOT NULL,
                 detail_json TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_v2_job_events_job_cursor
+                ON v2_job_events(job_id, cursor);
             CREATE TABLE IF NOT EXISTS v2_job_cancellations (
                 job_id TEXT PRIMARY KEY,
                 reason TEXT NOT NULL,
                 requested_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS v2_live_idempotency (
+                idempotency_key TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL,
+                response_json TEXT
+            );
             """
         )
-        self.connection.commit()
+        # Serialize schema inspection and migration across concurrent service/worker starts.
+        self.connection.execute("BEGIN IMMEDIATE")
+        with self.connection:
+            columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(v2_jobs)")}
+            additions = {
+                "worker_pid": "INTEGER",
+                "latest_progress_json": "TEXT",
+                "last_cursor": "INTEGER DEFAULT 0",
+            }
+            migrated = any(name not in columns for name in additions)
+            for name, declaration in additions.items():
+                if name not in columns:
+                    self.connection.execute(f"ALTER TABLE v2_jobs ADD COLUMN {name} {declaration}")
+            if migrated:
+                # One-time ordered backfill; subsequent status reads never replay history.
+                for row in self.connection.execute("SELECT * FROM v2_job_events ORDER BY cursor"):
+                    self._update_event_summary(
+                        row["job_id"], row["status"], json.loads(row["detail_json"]), row["cursor"]
+                    )
+
+    def claim_live_patch(self, request: RequestV2) -> ResponseV2 | None:
+        """Commit ownership before mutation; never retry an unfinished execution."""
+        fingerprint = _request_fingerprint(request)
+        self.connection.execute("BEGIN IMMEDIATE")
+        with self.connection:
+            row = self.connection.execute(
+                "SELECT * FROM v2_live_idempotency WHERE idempotency_key = ?",
+                (request.idempotency_key,),
+            ).fetchone()
+            if row is not None:
+                if row["fingerprint"] != fingerprint:
+                    raise ExecutionError(
+                        "idempotency_conflict",
+                        "Idempotency key belongs to a different request",
+                        phase="admission",
+                    )
+                if row["status"] in {"completed", "failed"} and row["response_json"]:
+                    return ResponseV2(**json.loads(row["response_json"]))
+                raise ExecutionError(
+                    "execution_uncertain",
+                    "Live patch is running or its outcome is uncertain. Inspect the design "
+                    "manually or with a read-only operation before retrying with a new key.",
+                    phase="admission",
+                )
+            self.connection.execute(
+                "INSERT INTO v2_live_idempotency VALUES (?, ?, 'running', NULL)",
+                (request.idempotency_key, fingerprint),
+            )
+        return None
+
+    def finish_live_patch(self, request: RequestV2, response: ResponseV2) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE v2_live_idempotency SET status = ?, response_json = ? "
+                "WHERE idempotency_key = ? AND fingerprint = ? AND status = 'running'",
+                (
+                    response.status,
+                    json.dumps(redact(response.to_dict()), ensure_ascii=False, sort_keys=True),
+                    request.idempotency_key,
+                    _request_fingerprint(request),
+                ),
+            )
 
     def submit(
         self,
@@ -383,12 +457,46 @@ class V2JobStore:
             self._event(job_id, status, detail or {"event": f"job.{status}"})
         return self.get(job_id)
 
-    def _event(self, job_id: str, status: str, detail: dict[str, Any]) -> None:
+    def _update_event_summary(self, job_id, status, detail, cursor):
+        event = detail.get("event")
+        pid = (
+            detail.get("pid")
+            if event == "worker.started" or (event == "worker.spawned" and status == "queued")
+            else None
+        )
+        progress = detail.get("progress") if event == "job.progress" else None
+        ambiguous_spawn = (
+            event == "worker.spawned"
+            and status == "queued"
+            and any(
+                ev["detail"].get("event") == "worker.spawned" and ev["detail"].get("pid") != pid
+                for ev in self.events(job_id)
+            )
+        )
         self.connection.execute(
+            "UPDATE v2_jobs SET worker_pid = CASE WHEN ? THEN NULL "
+            "ELSE COALESCE(?, worker_pid) END, "
+            "latest_progress_json = COALESCE(?, latest_progress_json), last_cursor = ? "
+            "WHERE job_id = ?",
+            (
+                ambiguous_spawn,
+                pid,
+                json.dumps(progress, sort_keys=True) if isinstance(progress, dict) else None,
+                cursor,
+                job_id,
+            ),
+        )
+
+    def _event(self, job_id: str, status: str, detail: dict[str, Any]) -> dict[str, Any]:
+        timestamp = _utc_now()
+        clean_detail = redact(detail)
+        cursor = self.connection.execute(
             "INSERT INTO v2_job_events (job_id, timestamp, status, detail_json) "
             "VALUES (?, ?, ?, ?)",
-            (job_id, _utc_now(), status, json.dumps(redact(detail), sort_keys=True)),
-        )
+            (job_id, timestamp, status, json.dumps(clean_detail, sort_keys=True)),
+        ).lastrowid
+        self._update_event_summary(job_id, status, clean_detail, cursor)
+        return {"cursor": cursor, "timestamp": timestamp, "status": status, "detail": clean_detail}
 
     def get(self, job_id: str) -> dict[str, Any]:
         row = self.connection.execute(
@@ -422,14 +530,22 @@ class V2JobStore:
         ]
 
     def record_event(self, job_id: str, detail: dict[str, Any]) -> dict[str, Any]:
+        self.connection.execute("BEGIN IMMEDIATE")
+        with self.connection:
+            row = self.connection.execute(
+                "SELECT status FROM v2_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown job: {job_id}")
+            return self._event(job_id, str(row["status"]), detail)
+
+    def latest_progress(self, job_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
-            "SELECT status FROM v2_jobs WHERE job_id = ?", (job_id,)
+            "SELECT latest_progress_json FROM v2_jobs WHERE job_id = ?", (job_id,)
         ).fetchone()
         if row is None:
             raise KeyError(f"Unknown job: {job_id}")
-        with self.connection:
-            self._event(job_id, str(row["status"]), detail)
-        return self.events(job_id)[-1]
+        return json.loads(row[0]) if row[0] else None
 
     def cancel(self, job_id: str, reason: str = "Cancelled by user") -> dict[str, Any]:
         clean_reason = reason.strip() or "Cancelled by user"
@@ -472,49 +588,54 @@ class V2JobStore:
             is not None
         )
 
-    def recover_orphans(self) -> list[dict[str, Any]]:
+    def _worker_pids(self, row) -> list[int]:
+        if row["worker_pid"] is not None:
+            return [int(row["worker_pid"])]
+        event = "worker.started" if row["status"] == "running" else "worker.spawned"
+        pids = [
+            int(ev["detail"]["pid"])
+            for ev in self.events(row["job_id"])
+            if ev["detail"].get("event") == event
+        ]
+        return pids[-1:] if row["status"] == "running" else pids
+
+    def recover_orphans(self, job_id: str | None = None) -> list[dict[str, Any]]:
+        query = (
+            "SELECT job_id, status, worker_pid FROM v2_jobs WHERE status IN ('queued', 'running')"
+        )
         rows = self.connection.execute(
-            "SELECT job_id, status FROM v2_jobs WHERE status IN ('queued', 'running')"
+            query + (" AND job_id = ?" if job_id is not None else ""),
+            (job_id,) if job_id is not None else (),
         ).fetchall()
         recovered: list[dict[str, Any]] = []
         for row in rows:
+            pids = self._worker_pids(row)
+            if not pids or any(_pid_is_alive(pid) for pid in pids):
+                continue
             job_id = str(row["job_id"])
+            # Acquire a write lock only for a suspected orphan, then recheck ownership.
             self.connection.execute("BEGIN IMMEDIATE")
             with self.connection:
-                current = self.get(job_id)
+                current = self.connection.execute(
+                    "SELECT job_id, status, worker_pid FROM v2_jobs WHERE job_id = ?", (job_id,)
+                ).fetchone()
                 if current["status"] not in {"queued", "running"}:
                     continue
-                evts = self.events(job_id)
-                owners = [
-                    ev["detail"]["pid"]
-                    for ev in evts
-                    if ev["detail"].get("event") == "worker.started"
-                ]
-                pids = (
-                    owners[-1:]
-                    if current["status"] == "running"
-                    else [
-                        ev["detail"]["pid"]
-                        for ev in evts
-                        if ev["detail"].get("event") == "worker.spawned"
-                    ]
-                )
-                if not pids or any(_pid_is_alive(int(pid)) for pid in pids):
+                pids = self._worker_pids(current)
+                if not pids or any(_pid_is_alive(pid) for pid in pids):
                     continue
                 err = {
                     "code": "worker_orphaned",
                     "message": "Detached solver worker exited without writing a terminal result",
                     "recoverable": False,
-                    "details": {"last_pid": int(pids[-1])},
+                    "details": {"last_pid": pids[-1]},
                 }
                 self.connection.execute(
                     "UPDATE v2_jobs SET status = 'failed', error_json = ?, updated_at = ? "
                     "WHERE job_id = ?",
                     (json.dumps(err, sort_keys=True), _utc_now(), job_id),
                 )
-                self._event(
-                    job_id, "failed", {"event": "worker.orphaned", "last_pid": int(pids[-1])}
-                )
+                self._event(job_id, "failed", {"event": "worker.orphaned", "last_pid": pids[-1]})
             recovered.append(self.get(job_id))
         return recovered
 
@@ -712,11 +833,208 @@ def authorize_captured_aedt_session(
     }
 
 
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ORIGINAL_SUBPROCESS_POPEN = subprocess.Popen
+
+
+def _persistent_live_runner(runner: str) -> str:
+    """Share the one-shot action implementation, but bind Desktop only once.
+
+    Each action gets a fresh namespace. All imports, COM calls and release run
+    on the worker's main thread. The duplicated stdout fd is protocol-only,
+    including when native libraries print directly to stdout.
+    """
+    header, action = runner.split("class _InspectApi:", 1)
+    header = header.replace(
+        "req_path, res_path = sys.argv[1], sys.argv[2]\n"
+        'req = json.loads(open(req_path, encoding="utf-8").read())\n',
+        "",
+    )
+    action = "class _InspectApi:" + action.rsplit("finally:", 1)[0]
+    action = action.replace(
+        'open(res_path, "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False))',
+        "pass  # result is returned through the worker protocol",
+    ).replace(
+        "except Exception as exc:\n    if req.get", "except BaseException as exc:\n    if req.get"
+    )
+    return f"""
+import contextlib, json, os, sys
+sys.stdin.reconfigure(encoding="utf-8")
+wire = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
+os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+header = compile({header!r}, "<aedt-live-attach>", "exec")
+action = compile({action!r}, "<aedt-live-action>", "exec")
+bound = None
+try:
+    for line in sys.stdin:
+        fatal = False
+        try:
+            req = json.loads(line)
+            if bound is None:
+                bound = {{"req": req}}
+                try:
+                    exec(header, bound, bound)
+                except BaseException:
+                    fatal = True
+                    raise
+            try:
+                actual = int(bound["desktop"].odesktop.GetProcessID())
+                if actual != int(bound["pid"]):
+                    raise RuntimeError("Attached AEDT session identity changed")
+            except BaseException:
+                fatal = True
+                raise
+            ns = dict(bound, req=req)
+            try:
+                exec(action, ns, ns)
+            finally:
+                # Detect disconnection even when live_patch converted an exception
+                # into structured partial-mutation evidence.
+                try:
+                    if int(bound["desktop"].odesktop.GetProcessID()) != int(bound["pid"]):
+                        fatal = True
+                except BaseException:
+                    fatal = True
+            if fatal and ns["out"].get("ok") is not False:
+                raise RuntimeError("AEDT connection lost during request")
+            reply = {{"result": ns["out"], "fatal": fatal}}
+            encoded = json.dumps(reply, ensure_ascii=False)
+        except BaseException as exc:
+            encoded = json.dumps({{"error": str(exc), "fatal": fatal}})
+        wire.write(encoded + "\\n")
+        wire.flush()
+        if fatal:
+            break
+finally:
+    if bound and "desktop" in bound:
+        with contextlib.suppress(BaseException):
+            bound["desktop"].release_desktop(close_projects=False, close_on_exit=False)
+"""
+
+
+class _PersistentAedtLiveWorker:
+    """Own one Python child, never the attached AEDT process."""
+
+    def __init__(self, python_exe: str, runner: str, env: dict[str, str]):
+        self.process = subprocess.Popen(  # noqa: S603
+            [python_exe, "-u", "-c", _persistent_live_runner(runner)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            cwd=tempfile.gettempdir(),
+        )
+        self.replies: queue.Queue = queue.Queue()
+        self.last_used = time.monotonic()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        try:
+            for line in self.process.stdout:
+                self.replies.put(json.loads(line))
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.replies.put(None)
+
+    def request(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        self.process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.process.stdin.flush()
+        try:
+            reply = self.replies.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise subprocess.TimeoutExpired(self.process.args, timeout) from exc
+        if reply is None:
+            raise RuntimeError("AEDT live worker exited or closed its output")
+        self.last_used = time.monotonic()
+        return reply
+
+    def close(self):
+        with suppress(OSError):
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.reader.join(timeout=2)
+        self.process.stdout.close()
+
+
+class _AedtLiveWorkerPool:
+    """Serialize requests and reclaim idle connections without another request."""
+
+    def __init__(self, idle_ttl: float = 120):
+        if not 0 < idle_ttl < float("inf"):
+            raise ValueError("AEDT live worker idle TTL must be positive and finite")
+        self.idle_ttl = idle_ttl
+        self.workers: dict[tuple, _PersistentAedtLiveWorker] = {}
+        self.lock = threading.RLock()
+        self.stopped = threading.Event()
+        self.reaper = threading.Thread(target=self._reap, daemon=True)
+        atexit.register(self.close)
+        self.reaper.start()
+
+    def _reap(self):
+        while not self.stopped.wait(min(self.idle_ttl, 1)):
+            with self.lock:
+                for key, worker in list(self.workers.items()):
+                    if time.monotonic() - worker.last_used >= self.idle_ttl:
+                        self.workers.pop(key).close()
+
+    def request(self, key, runner, env, payload, timeout):
+        with self.lock:
+            if self.stopped.is_set():
+                raise RuntimeError("AEDT live worker pool is closed")
+            worker = self.workers.get(key)
+            if worker and worker.process.poll() is not None:
+                self.workers.pop(key).close()
+                worker = None
+            if worker is None:
+                worker = _PersistentAedtLiveWorker(key[0], runner, env)
+                self.workers[key] = worker
+            try:
+                reply = worker.request(payload, timeout)
+            except BaseException:
+                self.workers.pop(key).close()
+                # Never replay a potentially applied live mutation.
+                raise
+            if reply.get("fatal"):
+                self.workers.pop(key).close()
+            return reply
+
+    def close(self):
+        self.stopped.set()
+        with self.lock:
+            for worker in self.workers.values():
+                worker.close()
+            self.workers.clear()
+        if threading.current_thread() is not self.reaper:
+            self.reaper.join(timeout=2)
+        atexit.unregister(self.close)
+
+
 class AnsysBridgeAdapter:
     """Implements all 13 canonical Protocol v2 bridge operations with flat data responses."""
 
     name = "ansysem-agent-bridge"
     version = __version__
+
+    def __init__(self):
+        self._live_workers = None
+        self._live_workers_lock = threading.Lock()
+
+    def close(self):
+        with self._live_workers_lock:
+            if self._live_workers is not None:
+                self._live_workers.close()
+
+    def __del__(self):
+        with suppress(Exception):
+            self.close()
 
     def _hydrate_target(self, target: Mapping[str, Any]) -> dict[str, Any]:
         merged = dict(target)
@@ -1452,6 +1770,44 @@ finally:
             "session_project_name": session_coords.get("project_name"),
             **req_payload,
         }
+        # Unidentified discovery stays one-shot: an active window may change.
+        # Preserve existing subprocess monkeypatch seams used by integrations.
+        if (
+            session_coords["pid"] is not None
+            and subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+            and subprocess.Popen is _ORIGINAL_SUBPROCESS_POPEN
+        ):
+            session = req_payload.get("session") or target.get("session") or {}
+            key = (
+                sys.executable,
+                payload["session_pid"],
+                payload["session_port"],
+                version,
+                env.get("DISPLAY"),
+                payload["session_transport"],
+                session_coords.get("session_id"),
+                str(
+                    req_payload.get(
+                        "non_graphical", session.get("non_graphical", target.get("non_graphical"))
+                    )
+                ),
+                str(req_payload.get("mode", session.get("mode", target.get("mode")))),
+                inst_root,
+                hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest(),
+            )
+            with self._live_workers_lock:
+                if self._live_workers is None:
+                    self._live_workers = _AedtLiveWorkerPool(
+                        float(os.environ.get("ANSYSEM_LIVE_WORKER_IDLE_TTL", "120"))
+                    )
+                pool = self._live_workers
+            reply = pool.request(key, runner, env, payload, max(5, int(wait_sec)))
+            if "error" in reply:
+                message = reply["error"]
+                if "ambiguous_session:" in message:
+                    raise ExecutionError("ambiguous_session", message)
+                raise RuntimeError(f"AEDT {req_payload.get('action', 'inspect')} failed: {message}")
+            return self._live_result(reply["result"])
         with tempfile.TemporaryDirectory(prefix="aedt-live-") as tmpdir:
             tdir = Path(tmpdir)
             req_file = tdir / "req.json"
@@ -1473,17 +1829,21 @@ finally:
                     raise ExecutionError("ambiguous_session", err_tail)
                 raise RuntimeError(f"AEDT {action_name} failed (rc={proc.returncode}): {err_tail}")
             result = json.loads(res_file.read_text(encoding="utf-8"))
-            if result.get("ok") is False:
-                raise ExecutionError(
-                    result.get("error_code", "execution_failed"),
-                    result.get("error_message", "AEDT live patch failed"),
-                    evidence={
-                        k: v
-                        for k, v in result.items()
-                        if k not in {"ok", "error_code", "error_message"}
-                    },
-                )
-            return result
+            return self._live_result(result)
+
+    @staticmethod
+    def _live_result(result):
+        if result.get("ok") is False:
+            raise ExecutionError(
+                result.get("error_code", "execution_failed"),
+                result.get("error_message", "AEDT live patch failed"),
+                evidence={
+                    k: v
+                    for k, v in result.items()
+                    if k not in {"ok", "error_code", "error_message"}
+                },
+            )
+        return result
 
     # --- Docs root resolution helper ---
 
@@ -1718,6 +2078,7 @@ finally:
             root,
             query,
             module=request.payload.get("module"),
+            refresh=bool(request.payload.get("refresh", False)),
             limit=limit,
             version=version,
         )
@@ -2067,6 +2428,7 @@ class DurableAnsysService:
         self.spawn = _spawn_detached_worker
 
     def close(self) -> None:
+        self.adapter.close()
         self.store.close()
 
     def _worker_command(self, request: RequestV2, job_id: str) -> list[str]:
@@ -2107,17 +2469,12 @@ class DurableAnsysService:
         return f"ansysem:copy_solve:{canonical}:{patch_id}"
 
     def _op_job_status(self, request: RequestV2) -> dict[str, Any]:
-        self.store.recover_orphans()
         job_id = str(request.payload.get("job_id") or "").strip()
         if not job_id:
             raise ValueError("job.status requires payload.job_id")
+        self.store.recover_orphans(job_id)
         job = self.store.get(job_id)
-        latest_progress: dict[str, Any] | None = None
-        for ev in reversed(self.store.events(job_id)):
-            detail = ev.get("detail") or {}
-            if detail.get("event") == "job.progress" and isinstance(detail.get("progress"), dict):
-                latest_progress = detail["progress"]
-                break
+        latest_progress = self.store.latest_progress(job_id)
         elapsed_seconds: float | None = None
         try:
             started_dt = datetime.fromisoformat(str(job["created_at"]).replace("Z", "+00:00"))
@@ -2131,9 +2488,14 @@ class DurableAnsysService:
             elapsed_seconds = None
         stage = (latest_progress or {}).get("phase") or job["status"]
         percent = (latest_progress or {}).get("percent")
+        public_status = (
+            "cancellation_requested"
+            if job["status"] == "running" and self.store.cancellation_requested(job_id)
+            else job["status"]
+        )
         data: dict[str, Any] = {
             "job_id": job["job_id"],
-            "status": job["status"],
+            "status": public_status,
             "progress": latest_progress,
             "percent": percent,
             "stage": stage,
@@ -2220,12 +2582,18 @@ class DurableAnsysService:
 
     def handle(self, request: RequestV2) -> ResponseV2:
         started = time.monotonic()
+        live_claimed = False
         try:
             op = request.operation
             if op not in CANONICAL_OPS:
                 raise ValueError(f"Unsupported Protocol v2 operation: {op!r}")
             if op == "eda.copy_solve":
                 return self._submit_copy_solve(request, started)
+            if op == "eda.live_patch" and request.idempotency_key:
+                cached = self.store.claim_live_patch(request)
+                if cached is not None:
+                    return cached
+                live_claimed = True
             dispatch_map = {
                 "bridge.info": self.adapter.op_bridge_info,
                 "context.list": self.adapter.op_context_list,
@@ -2242,7 +2610,7 @@ class DurableAnsysService:
             }
             data = dispatch_map[op](request)
             elapsed_ms = int(round((time.monotonic() - started) * 1000))
-            return ResponseV2(
+            response = ResponseV2(
                 request_id=request.request_id,
                 ok=True,
                 status="completed",
@@ -2253,7 +2621,7 @@ class DurableAnsysService:
             )
         except Exception as exc:
             elapsed_ms = int(round((time.monotonic() - started) * 1000))
-            return ResponseV2(
+            response = ResponseV2(
                 request_id=request.request_id,
                 ok=False,
                 status="failed",
@@ -2262,6 +2630,9 @@ class DurableAnsysService:
                 error=_error_object(exc),
                 duration_ms=elapsed_ms,
             )
+        if live_claimed:
+            self.store.finish_live_patch(request, response)
+        return response
 
 
 def serve_json_lines_v2(
