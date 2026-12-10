@@ -179,5 +179,5 @@ ansysem-agent --profile <profile> context-addin install --version <version> --po
 <p>升级至 <code>ansysem-agent-bridge==0.6.0a4</code>（建议带 <code>--include-deps</code>）并重新执行 <code>ansysem-agent context-addin install --personal-lib &lt;路径&gt;</code>，安装器会自动剪除旧版弹窗后台与多余的 Automation 按钮。</p>
 </details>
 
-- **文档**：[AEDT 上下文指南（`Copy for AI`）](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [更新日志](CHANGELOG.md)
+- **文档**：[能力与版本边界矩阵](docs/CAPABILITY_MATRIX.md) · [AEDT 上下文指南（`Copy for AI`）](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [更新日志](CHANGELOG.md)
 - **生态仓库**：[EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) · [Virtuoso Agent Bridge](https://github.com/cottman99/virtuoso-agent-bridge) · [ADS Agent Bridge](https://github.com/cottman99/ads-agent-bridge)
