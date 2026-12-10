@@ -20,6 +20,60 @@ from .config import agent_home
 _EXTENSIONS = {".html", ".htm", ".md", ".rst", ".py", ".pyi"}
 
 
+def docs_cache(root: Path, version: str | None) -> Path:
+    partition = hashlib.sha256(f"{root}\0{version or 'unknown'}".encode()).hexdigest()[:24]
+    return agent_home(ensure=True) / "docs" / partition
+
+
+def prepared_docs(root: str | Path, *, version: str | None = None, refresh: bool = False):
+    """Resolve a published corpus without inspecting its source tree.
+
+    Ingestion itself still scans on explicit calls, including background batches.
+    Queries use the published generation until an explicit refresh is requested.
+    """
+    source = Path(root).expanduser().resolve()
+    if not refresh:
+        pointer = docs_cache(source, version) / "current.json"
+        if pointer.is_file():
+            try:
+                state = json.loads(pointer.read_text(encoding="utf-8"))
+                if Path(state["root"]).is_dir():
+                    return state
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        if (
+            any(
+                (source / relative).is_file()
+                for relative in (
+                    "retrieval/indexes/manifest.json",
+                    "retrieval/manifest.json",
+                    "retrieval/indexes/topic_index.jsonl",
+                    "retrieval/indexes/document_index.json",
+                    "retrieval/indexes/symbol_index.json",
+                    "retrieval/indexes/symbol_index.jsonl",
+                )
+            )
+            or (source / "markdown").is_dir()
+            or (source / "sources/markdown").is_dir()
+        ):
+            return {
+                "status": "ready",
+                "root": str(source),
+                "source_root": str(source),
+                "version": version,
+                "origin": "existing_markdown",
+                "execution_available": True,
+            }
+    state = ensure_docs(source, version=version)
+    if state.get("origin") == "existing_markdown":
+        cache = docs_cache(source, version)
+        with build_lock(cache / ".build.lock"):
+            temporary = cache / "current.tmp"
+            temporary.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(temporary, cache / "current.json")
+    return state
+
+
 def _pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -169,8 +223,7 @@ def ensure_docs(
             "fingerprint": fingerprint,
             "execution_available": True,
         }
-    partition = hashlib.sha256(f"{source}\0{version or 'unknown'}".encode()).hexdigest()[:24]
-    cache = agent_home(ensure=True) / "docs" / partition
+    cache = docs_cache(source, version)
     pointer = cache / "current.json"
     with build_lock(cache / ".build.lock"):
         previous = json.loads(pointer.read_text(encoding="utf-8")) if pointer.is_file() else {}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0a3 - 2026-12-10
+
+- **Persistent session-keyed live worker**: Reuse Python + PyAEDT + Desktop across warm `eda.inspect` / `eda.live_patch` calls with strict session isolation, idle TTL eviction, and `atexit` cleanup.
+- **Inverted docs index & O(1) `V2JobStore`**: Eliminate full-directory scans and `.md` corpus sweeps on warm docs queries; add `(job_id, cursor)` index, denormalized progress/PID columns, durable `live_patch` idempotency with `redact()`, and honest `cancellation_requested` status; depend on `eda-bridge-runtime>=0.6.0a3,<0.7`.
+
 ## 0.6.0a2 - 2026-12-09
 
 - **Retire fragile in-place programmatic rollback**: Return explicit `unsupported_operation` on `eda.rollback` and preserve live state with `partial_mutation_possible=True` on validation failure instead of implicit single-step `odesign.Undo()`.

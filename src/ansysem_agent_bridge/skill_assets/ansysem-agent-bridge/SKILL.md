@@ -47,7 +47,7 @@ Resolve `eda://c/<id>` via `eda.context` or MCP resource `eda://c/{id}` before m
 | `ansys.pyaedt.desktop` | live, background | PyAEDT `Desktop` + `get_pyaedt_app` |
 | `ansys.pyedb` | offline | PyEDB `Edb` (`.aedb`) |
 
-In `eda.copy_solve`, use `context["helpers"].configure_discrete_sweep(...)` and `context["helpers"].solve_and_extract_sparams(...)` so sweeps, multi-core solve, real/imag matrix indexing, `sparams.json`, and Touchstone `.sNp` promote cleanly to `artifact_root` (`summary.json`).
+In `eda.run(mode="copy_solve")`, use `context["helpers"].configure_discrete_sweep(...)` and `context["helpers"].solve_and_extract_sparams(...)` so sweeps, multi-core solve, real/imag matrix indexing, `sparams.json`, and Touchstone `.sNp` promote cleanly to `artifact_root` (`summary.json`).
 
 ## Setup & Administration CLI
 

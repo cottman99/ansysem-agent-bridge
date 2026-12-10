@@ -78,7 +78,10 @@ def get_pyaedt_app(p, d): return App()
             )
         )
 
-    return run, project, module
+    try:
+        yield run, project, module
+    finally:
+        adapter.close()
 
 
 @pytest.mark.parametrize("policy", ["user_approval", "agent_decided", "auto_save"])
@@ -143,15 +146,15 @@ def test_native_disk_change_independent_of_wrapper_save(live):
 
 
 def test_missing_disk_and_failed_save(live):
-    run, project, module = live
+    run, project, _ = live
     project.unlink()
     assert run()["source_disk_state"] == "unknown"
-    module.write_text(
-        module.read_text().replace(
-            "project.write_text('saved')", "raise RuntimeError('save failed')"
-        )
+    # Inject failure into the live app: modules now remain imported in the worker.
+    result = run(
+        save_policy="auto_save",
+        code="def fail_save():\n    raise RuntimeError('save failed')\n"
+        "api.app.save_project = fail_save\nresult = {}",
     )
-    result = run(save_policy="auto_save")
     assert result["save_result"] == "failed"
     assert "save failed" in result["save_warning"]
 
