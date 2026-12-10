@@ -1,32 +1,56 @@
-# Capability, mechanism, and evidence matrix
+# AnsysEM Agent Bridge — Capability, Version & Boundary Matrix (`v0.6.0a4`)
 
-Operation roles and migration decisions are recorded separately in
-[`OPERATION_CLASSIFICATION.md`](OPERATION_CLASSIFICATION.md).
+This document is the single source of truth for **Ansys Electronics Desktop (AEDT)** capabilities, version/OS coverage, `Copy for AI` surface precision, and confirmed vendor API boundaries. It is updated as AEDT versions and bridge capabilities evolve.
 
-| User task | Bridge mechanism | Alpha status | Boundary |
-| --- | --- | --- | --- |
-| Discover configured AEDT installations | Environment and explicit local configuration | Implemented | Never silently chooses among multiple installations |
-| Verify an HFSS 3D Layout project bundle | `.aedt` hash plus `.aedb/edb.def` presence | Implemented | Does not prove design or solver correctness |
-| Inspect current capability state | Versioned capability descriptors | Implemented | Static declaration and dynamic availability remain separate |
-| Start from no project through the generic Runtime | Typed `project.create` creates one non-existing HFSS 3D Layout bundle, saves and closes it, performs a fresh AEDT reopen, and returns an opaque, privately content-bound `EDA_CONTEXT`; context-driven `native.execute` materializes fixed source identity and returns a continuation Context | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 / Linux / `DISPLAY=:4.0`; continuation binding and conflict paths are synthetic-tested | HFSS 3D Layout only; refuses overwrite, does not solve, does not expose the remote project path or fingerprint in the token, and does not derive engineering scope or validation |
-| Expose AnsysEM as an EDA worker to a local or remote Agent host | Runtime capabilities report `execution_host_role=eda-worker` and `run_model=durable`; job status and event responses preserve the original Run identity; detached workers inherit the registered connection profile | Unit-tested and validated through the installed Agent-host Runtime over SSH on AEDT 2026.1 / Linux / `DISPLAY=:4.0` | Agent-side Skill/MCP files are not required on an EDA-only host; detached execution remains host-side |
-| Capture a compact host/project snapshot | Revision-aware runtime snapshot | Implemented | Host snapshot is not live AEDT proof |
-| Read live HFSS 3D Layout identity | Bounded PyAEDT live probe; optionally reuses an exact Runtime-owned session through its opaque resource id and handle | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 on Linux; cold and owned-session timing is recorded separately | A cold probe opens and closes only its own new session; reuse requires matching project, version, design, process, and active ownership and never selects an arbitrary running AEDT process |
-| Make a small supervised change in the design currently visible in AEDT | `design.live_patch` and `design.live_finalize` reuse either an exact Runtime-owned session or the live project/design Context captured by the add-in; the shared `eda.live-edit/v1` envelope carries typed operations, idempotent patch IDs, immediate object-level readback, and patch-local rollback | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 / Linux / `DISPLAY=:4.0`; variable editing and live HFSS 3D Layout rectangle creation were exercised independently through Codex and Pi Agent | Current typed operations edit design variables or create a rectangle on an existing layout layer. Context identity is revalidated on every call; it does not grant release authority, and save/discard is never implicit |
-| Export an HFSS 3D Layout image | Native editor `ZoomToFit` and `ExportImage` behind a bounded adapter | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 on Linux | Image is presentation evidence only |
-| Build a bounded HFSS 3D Layout design from an empty project | Typed materials, bottom-to-top stackup, rectangles, traces, edge ports, and setup through PyEDB; matching AEDT save and fresh PyEDB/AEDT reopens | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 / PyEDB 0.82.0 / Linux / `DISPLAY=:4.0` | v1 supports the declared primitive and edge-port families, not arbitrary modeler calls or every HFSS 3D Layout feature |
-| Solve an explicit sweep and return usable results | Typed named discrete sweep, blocking AEDT analysis, finite numeric readback, CSV export, native report creation, source preservation, and fresh AEDT reopen | Validated with a five-point synthetic two-port acceptance on AEDT 2026.1.0 / PyAEDT 1.4.0 / Linux / `DISPLAY=:4.0` | Proves workflow execution and persisted evidence, not RF accuracy, convergence quality, or suitability of an untuned synthetic design |
-| Apply a typed HFSS 3D Layout transaction | Named runtime profile plus non-overwriting copy, registered native operations, save/close, fresh reopen, and assertions | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 on Linux | Current v1 operations are exact property changes and semantic outer-edge gap-port creation; no solve or packaging |
-| Apply a typed bondwire transaction | Source fingerprints plus PyEDB mutation, AEDT save/close, fresh AEDT and PyEDB reopens, and geometric assertions | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 / PyEDB 0.82.0 on Linux | Structured APD profiles and exact-name bondwire changes only; no raw APD block, arbitrary call, solve, or packaging |
-| Iterate without creating a version per attempt | One candidate workspace, optimistic revision, idempotent typed patch journal, internal checkpoints, rollback/abort, durable promotion intent, and explicit clean-replay promotion | Validated on AEDT 2026.1.0 / PyAEDT 1.4.0 / PyEDB 0.82.0 on Linux; interruption paths are synthetic-tested | Candidate checkpoints are not delivery revisions; the selected adapter still limits available mutations |
-| Query local version-matched documentation | Configured private corpus and bounded source references | Implemented | Documentation is not redistributed or treated as runtime proof |
-| Reach documented geometry, port, meshing, solver, or reporting APIs outside a certified workflow | Governed official-code lane planned; not yet implemented | Not claimed | Do not infer absence from the workflow catalog and do not add one Bridge wrapper per vendor method |
-| General GUI automation | Not claimed | Not claimed | No blind coordinate or screenshot-only success path |
+## Status Legend
 
-Unit tests protect public contracts and failure behavior. Real AEDT validation
-is reported separately and does not broaden untested product claims.
+- **`✅ Verified`**: Exercised and confirmed against a real AEDT installation on the listed version and OS.
+- **`🟡 Partial / Degraded`**: Works with an explicit, honest degradation or narrower scope.
+- **`🧪 Day-0 / Unverified`**: Implemented against official SDK/API specs, pending live verification on that target version/OS.
+- **`⛔ Vendor Limit`**: Confirmed upstream Ansys AEDT API / XSD / UI boundary (with exact technical evidence below).
+- **`➖ N/A`**: Not applicable to this version or platform.
 
-`ValidateDesign` raised a PyAEDT gRPC API error in the Linux acceptance. The
-Bridge preserves prior live readback and reports `attention_required`; it does
-not claim that validation passed. See the
-[sanitized acceptance record](VALIDATION_AEDT_2026R1_LINUX.md).
+---
+
+## 1. AEDT Version × OS Support
+
+| AEDT Version | Windows | Linux | Notes |
+| :--- | :---: | :---: | :--- |
+| **AEDT 2026 R1 (`v261`)** | ✅ Verified | ✅ Verified | Full standalone 3D HFSS (`.aedt`), HFSS 3D Layout (`.aedt`+`.aedb`), PyAEDT, PyEDB, persistent live worker, and cached inverted docs index |
+| **AEDT 2025 R1 / R2** | 🧪 Day-0 / Unverified | 🧪 Day-0 / Unverified | Compatible via explicit `--aedt-root` / `--version` pinning |
+
+---
+
+## 2. `Copy for AI` Surface, Entry Point & Selection Precision
+
+| AEDT Window / Surface | Supported Entry Points | Windows Precision | Linux Precision | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **3D Modeler Canvas (HFSS, Maxwell, Q3D, Icepak)** | **Automation tab `Copy for AI` button** | ✅ Verified | ✅ Verified | Captures selected objects/faces/edges (`GetSelections`); canvas native right-click is a Vendor Limit (see Section 4) |
+| **HFSS 3D Layout Canvas** | **Automation tab `Copy for AI` button** | ✅ Verified | ✅ Verified | Captures selected primitives/vias/ports/components |
+| **Project Manager Tree — Project / Design / Folder Nodes** | **Tree right-click `Copy for AI`** | ✅ Verified | ✅ Verified | Exact project, design, and branch binding |
+| **Project Manager Tree — Leaf `/Item` Nodes (Port, Setup, Report, Trace)** | **Tree right-click `Copy for AI`** | ✅ Verified | 🟡 Partial / Degraded | Windows resolves exact clicked leaf via `.NET UIAutomationClient`; Linux returns sibling `branch_items[]` with `branch_item_unresolved: true` |
+| **Report / XY Plot / Smith Chart Window** | Automation tab (focus guard) / Tree `Results` right-click | 🟡 Partial / Degraded | ⛔ Vendor Limit | Windows UIA detects focused Report title and blocks stale 3D selection; neither OS exposes selected curves/markers inside a Report window |
+| **Non-HFSS Solvers in `RightClickMenu.xml` (Circuit, Maxwell 3D/2D, Q3D, Icepak)** | Tree right-click (76/100 menu budget) | 🟡 Partial / Degraded | 🟡 Partial / Degraded | Folder-level coverage (`Analysis`, `Results`, etc.) within AEDT's 100-entry custom menu cap; 24-entry headroom reserved for user menus |
+
+---
+
+## 3. Execution, `save_policy`, Solvers & Docs (`Protocol v2`)
+
+| Capability | Mechanism | Status | Boundary / Contract |
+| :--- | :--- | :---: | :--- |
+| **Read-Only Inspect (`eda.inspect`)** | Persistent session-keyed PyAEDT worker bound to exact `(pid, port)` | ✅ Verified | Strictly read-only; refuses to guess unbound windows or auto-open projects |
+| **Live Edit (`eda.run mode="live"`)** | Synchronous PyAEDT live edit on exact `(pid, port)` + optional conflict-guarded `branch_name` | ✅ Verified | Governed by persistent 3-mode `save_policy`: `user_approval` (default, never auto-saves), `agent_decided`, or `auto_save` (project-wide save scope guard enforced) |
+| **Programmatic Rollback (`eda.rollback`)** | Retired | ⛔ Vendor Limit | Explicitly returns `unsupported_operation`; engineers use native AEDT Undo or explicit `branch_name` / `copy_solve` |
+| **Background / Isolated Solve (`eda.run`)** | Standalone 3D `.aedt` (`ansys.pyaedt.hfss`), `.aedt`+`.aedb` (`hfss3dlayout`), generic `desktop`, offline `ansys.pyedb` | ✅ Verified | Live `.prof`/`profile.txt` progress, zero-copy `mode="background"` or opt-in bounded `mode="copy_solve"` (max 3 copies); cancel reaps solver PID tree |
+| **Local Version-Matched Docs (`eda.docs`)** | Cached inverted index + AST SDK symbol lookup (`pyaedt`, `pyedb`, `AnsysCopySolveHelpers`) | ✅ Verified | Private docs and `.aedt`/`.aedb` models stay strictly on the AEDT host |
+
+---
+
+## 4. Confirmed Vendor Hard Limits
+
+| Boundary | Status | Official Evidence |
+| :--- | :---: | :--- |
+| **3D Modeler / Layout Canvas Native Right-Click** | ⛔ Vendor Limit | Official `config/UI/uiConfigMenuRCM.xsd` and `config/UI/ElectronicsDesktop/EM/RightClickMenu.xml` only expose `<DesignerMenu>` `<Context>` entries for the Project Manager tree—no graphics canvas right-click hook exists. |
+| **Linux Project Manager Tree Leaf Resolution** | ⛔ Vendor Limit | `<UseProjectWindowSelectionContext>true</UseProjectWindowSelectionContext>` does not pass the clicked leaf item name into IronPython (`ScriptArgument` / `oDesktop`). Windows recovers it via `.NET UIAutomationClient`; Linux has no equivalent IronPython API and honestly reports `branch_item_unresolved: true` + `branch_items[]`. |
+| **Active Report Window Trace / Marker Selection** | ⛔ Vendor Limit | AEDT IronPython has no public API to query selected curves or markers inside an open XY Plot / Smith Chart window, nor active MDI report tab focus on Linux. |
+| **100-Entry Custom Menu Hard Cap** | ⛔ Vendor Limit | AEDT enforces a strict 100-entry total limit across `RightClickMenu*.xml`; the bridge uses 76/100 entries and guards against exceeding 100. |

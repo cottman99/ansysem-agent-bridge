@@ -179,5 +179,5 @@ All AI actions run over **Protocol v2** (`eda-bridge.protocol/v2`, Fast Lane + E
 <p>Upgrade to <code>ansysem-agent-bridge==0.6.0a4</code> (with <code>--include-deps</code>) and re-run <code>ansysem-agent context-addin install --personal-lib &lt;path&gt;</code>; it automatically removes obsolete pre-v0.5 popover daemons and extra Automation buttons.</p>
 </details>
 
-- **Guides**: [AEDT Context Guide (`Copy for AI`)](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [Changelog](CHANGELOG.md)
+- **Guides**: [Capability & Version Matrix](docs/CAPABILITY_MATRIX.md) · [AEDT Context Guide (`Copy for AI`)](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [Changelog](CHANGELOG.md)
 - **Ecosystem**: [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) · [Virtuoso Agent Bridge](https://github.com/cottman99/virtuoso-agent-bridge) · [ADS Agent Bridge](https://github.com/cottman99/ads-agent-bridge)
