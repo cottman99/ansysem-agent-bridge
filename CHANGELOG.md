@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0a4 - 2026-12-10
+
+- **Bilingual README alignment & stale benchmark removal**: Align `README.md` and `README.zh-CN.md` with `v0.6.0a4` (`save_policy`, persistent live worker, cached inverted docs index, retired programmatic `eda.rollback`, streamlined `/ui`), remove outdated pre-v0.6.0a4 live-edit latency numbers pending re-benchmarking, and bump `eda-bridge-runtime>=0.6.0a4,<0.7`.
+
 ## 0.6.0a3 - 2026-12-10
 
 - **Persistent session-keyed live worker**: Reuse Python + PyAEDT + Desktop across warm `eda.inspect` / `eda.live_patch` calls with strict session isolation, idle TTL eviction, and `atexit` cleanup.

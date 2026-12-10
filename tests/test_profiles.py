@@ -156,7 +156,7 @@ def test_profile_launch_preserves_runtime_stdio_v2(tmp_path: Path, monkeypatch) 
     lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     assert lines[0]["protocol"] == "eda-runtime.handshake/v2"
     assert lines[0]["bridge"] == "ansysem"
-    assert lines[0]["bridge_version"] == "0.6.0a3"
+    assert lines[0]["bridge_version"] == "0.6.0a4"
     assert lines[1]["protocol"] == "eda-runtime.response/v2"
     assert lines[1]["ok"] is True
     assert lines[1]["data"]["bridge"] == "ansysem"
