@@ -373,7 +373,7 @@ def _match_clicked_branch_item(branch, depth, choices, uia_info, base_depth):
         return exact_matches[0]
     if not exact_matches and len(decorated_matches) == 1:
         return decorated_matches[0]
-    if not exact_matches and not decorated_matches and len(tail) >= 1:
+    if not exact_matches and not decorated_matches and len(tail) == 1:
         # Fallback: some AEDT tree items collapse intermediate labels; match leaf uniquely.
         leaf = tail[-1]
         exact_leaf = [
@@ -506,6 +506,73 @@ def _editor_name(design, editor=None):
     return dtype
 
 
+def _xprop(args):
+    """Read bounded X11 properties from AEDT IronPython without a shell."""
+    from System.Diagnostics import Process, ProcessStartInfo
+
+    info = ProcessStartInfo("/usr/bin/xprop", "-len 2048 " + args)
+    info.UseShellExecute = False
+    info.RedirectStandardOutput = True
+    info.EnvironmentVariables.Remove("LD_LIBRARY_PATH")
+    proc = Process.Start(info)
+    try:
+        if not proc.WaitForExit(500):
+            proc.Kill()
+            return ""
+        return _to_text(proc.StandardOutput.ReadToEnd()) if proc.ExitCode == 0 else ""
+    finally:
+        proc.Dispose()
+
+
+def _x11_aedt_title(pid):
+    # MainWin reports a literal "null" for MainWindowTitle on Linux.
+    active = re.search(r"# (0x[0-9a-fA-F]+)\b", _xprop("-root _NET_ACTIVE_WINDOW"))
+    if not active or not int(active.group(1), 16):
+        return ""
+    props = _xprop("-id " + active.group(1) + " WM_CLASS WM_NAME _NET_WM_PID")
+    if not re.search(r'^WM_CLASS\(STRING\) = "ansysedt",', props, re.M):
+        return ""
+    # MainWin 2026 R1 omits this optional property. Never follow another
+    # process's window to fetch data: the object comes from the invoking design.
+    owner = re.search(r"^_NET_WM_PID\(CARDINAL\) = (\d+)", props, re.M)
+    if owner and int(owner.group(1)) != int(pid):
+        return ""
+    title = re.search(r'^WM_NAME\(\w+\) = "(.+)"$', props, re.M)
+    return title.group(1) if title else ""
+
+
+def _modeler_is_active(pid, project_name, design_name):
+    """Only reuse an already active HFSS Modeler, never activate it from a report."""
+    if not pid or not project_name or not design_name:
+        return False
+    try:
+        from System.Diagnostics import Process
+
+        title = _to_text(Process.GetProcessById(int(pid)).MainWindowTitle)
+        if title in ("", "null") and os.name == "posix" and os.environ.get("DISPLAY"):
+            title = _x11_aedt_title(pid)
+    except Exception:
+        return False
+    owner = project_name + " - " + design_name
+    # AEDT 2026 R1 appends the active MDI child title in brackets.
+    suffix = " - " + owner + " - 3D Modeler"
+    return title.endswith(suffix + " - [" + owner + " - Modeler]") or title.endswith(suffix)
+
+
+def _selection_editor(design, pid, project_name, design_name):
+    try:
+        if "GetActiveEditor" in dir(design):
+            return design.GetActiveEditor()
+        # The 2026 R1 HFSS child exposes GetSelections without switching views.
+        if _to_text(design.GetDesignType()) == "HFSS" and _modeler_is_active(
+            pid, project_name, design_name
+        ):
+            return _safe_child_object(design, "3D Modeler")
+    except Exception:
+        return None
+    return None
+
+
 def _read_grpc_port(odesktop):
     if "GetGrpcServerPort" not in dir(odesktop):
         return None
@@ -592,8 +659,8 @@ def capture(odesktop, scope="auto", _uia_probe=None):
         identity["design_type"] = _to_text(design.GetDesignType())
         identity["editor"] = _editor_name(design)
     if scope in ("auto", "canvas"):
-        # Never call design.SetActiveEditor(...) during read-only Copy for AI:
-        # mutating the active editor hijacks Report/Plot/Tree views.
+        # Check focus before looking up an editor. A stale selection may remain
+        # in the 3D window while the user is working on a report or tree.
         non_canvas_source, non_canvas_name = (
             _detect_non_canvas_focus(design, uia_info, project_name=project_name)
             if scope == "auto"
@@ -605,12 +672,7 @@ def capture(odesktop, scope="auto", _uia_probe=None):
             identity["focus_source"] = non_canvas_source
             scope = "design"
         else:
-            editor = None
-            if "GetActiveEditor" in dir(design):
-                try:
-                    editor = design.GetActiveEditor()
-                except Exception:
-                    editor = None
+            editor = _selection_editor(design, pid, project_name, design_name)
             active_ed_name = _editor_name(design, editor) if editor is not None else None
             if (
                 editor is None

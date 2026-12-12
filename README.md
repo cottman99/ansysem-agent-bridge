@@ -20,9 +20,9 @@
   <img src="docs/assets/readme/v05-dsh-inline-chips.png" alt="DeepSeek Harness composer mixing local Keysight ADS and remote SSH HFSS as native inline chips" width="820">
 </p>
 
-**AnsysEM Agent Bridge (`v0.6.0a4`)** is an open-source **MCP-ready Python automation bridge for Ansys Electronics Desktop (AEDT)**—delivering first-class support for **standalone 3D HFSS (`.aedt`)**, **HFSS 3D Layout (`.aedt` + `.aedb`)**, **PyAEDT**, and **PyEDB** on **Windows and Linux** AEDT hosts.
+**AnsysEM Agent Bridge (`v0.6.0a5`)** is an open-source **MCP-ready Python automation bridge for Ansys Electronics Desktop (AEDT)**—delivering first-class support for **standalone 3D HFSS (`.aedt`)**, **HFSS 3D Layout (`.aedt` + `.aedb`)**, **PyAEDT**, and **PyEDB** on **Windows and Linux** AEDT hosts.
 
-Paired with [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) (`>=0.6.0a4,<0.7`, Protocol v2), it binds **11 verified AI clients** (including **Codex Desktop & VS Code**, **DeepSeek Harness**, **Claude Desktop / Code**, **Gemini CLI**, **OpenCode**, and **VS Code Chat**) on **Windows, macOS, or Linux** controllers strictly to the exact captured `(pid, port)` AEDT session with direct live edits, zero-copy background solves, and opt-in bounded isolated copies.
+Paired with [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime) (`>=0.6.0a5,<0.7`, Protocol v2), it binds **11 verified AI clients** (including **Codex Desktop & VS Code**, **DeepSeek Harness**, **Claude Desktop / Code**, **Gemini CLI**, **OpenCode**, and **VS Code Chat**) on **Windows, macOS, or Linux** controllers strictly to the exact captured `(pid, port)` AEDT session with direct live edits, zero-copy background solves, and opt-in bounded isolated copies.
 
 ---
 
@@ -83,7 +83,8 @@ flowchart LR
 
 ```console
 # 1. Install ansysem-agent-bridge + eda-runtime CLI together (Protocol v2)
-pipx install --include-deps "ansysem-agent-bridge==0.6.0a4"
+pipx install --include-deps "ansysem-agent-bridge==0.6.0a5"
+# Linux HFSS 2026 R1 selection fallback needs /usr/bin/xprop and a focused X11 window.
 
 # 2. Pin your exact AEDT installation (never silently picks an unintended version)
 ansysem-agent --pretty setup \
@@ -100,16 +101,16 @@ eda-runtime doctor --probe
 Expected green check from `eda-runtime doctor --probe`:
 
 ```text
-[OK] hfss-local    local · ansysem_agent_bridge 0.6.0a4 · eda-bridge.protocol/v2
+[OK] hfss-local    local · ansysem_agent_bridge 0.6.0a5 · eda-bridge.protocol/v2
 ```
 
 ### Option B — Laptop AI Client (Windows / macOS / Linux) + Remote Linux AEDT Server (SSH)
 
-1. **On the remote Linux AEDT server**: install `pipx install "ansysem-agent-bridge==0.6.0a4"` and run `ansysem-agent --pretty setup ...` (pass `--skip-context-addin` on headless compute nodes).
+1. **On the remote Linux AEDT server**: install `pipx install "ansysem-agent-bridge==0.6.0a5"` and run `ansysem-agent --pretty setup ...` (pass `--skip-context-addin` on headless compute nodes).
 2. **On your laptop**: install `eda-bridge-runtime` and `ansysem-agent-bridge` in the same Python environment (so `connect` can bundle the SSH Worker Kernel) and provision in one command:
 
 ```console
-python -m pip install "eda-bridge-runtime==0.6.0a4" "ansysem-agent-bridge==0.6.0a4"
+python -m pip install "eda-bridge-runtime==0.6.0a5" "ansysem-agent-bridge==0.6.0a5"
 eda-runtime connect --ssh user@aedt-server
 # Optional: local /ui console, Streamable HTTP /mcp, and opt-in SSH clipboard mirroring
 eda-runtime serve --mirror-remote-clipboard
@@ -171,12 +172,12 @@ All AI actions run over **Protocol v2** (`eda-bridge.protocol/v2`, Fast Lane + E
 
 <details>
 <summary><strong>2. Does <code>copy_solve</code> work for standalone 3D HFSS <code>.aedt</code> projects without <code>.aedb</code>?</strong></summary>
-<p>Yes. In <code>v0.6.0a4</code>, standalone 3D HFSS <code>.aedt</code> (<code>ansys.pyaedt.hfss</code>), generic AEDT (<code>ansys.pyaedt.desktop</code>), HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code> (<code>ansys.pyaedt.hfss3dlayout</code>), and offline <code>.aedb</code> (<code>ansys.pyedb</code>) are all first-class targets.</p>
+<p>Yes. In <code>v0.6.0a5</code>, standalone 3D HFSS <code>.aedt</code> (<code>ansys.pyaedt.hfss</code>), generic AEDT (<code>ansys.pyaedt.desktop</code>), HFSS 3D Layout <code>.aedt</code> + <code>.aedb</code> (<code>ansys.pyaedt.hfss3dlayout</code>), and offline <code>.aedb</code> (<code>ansys.pyedb</code>) are all first-class targets.</p>
 </details>
 
 <details>
 <summary><strong>3. How do I upgrade cleanly from <code>v0.4.0a1</code>?</strong></summary>
-<p>Upgrade to <code>ansysem-agent-bridge==0.6.0a4</code> (with <code>--include-deps</code>) and re-run <code>ansysem-agent context-addin install --personal-lib &lt;path&gt;</code>; it automatically removes obsolete pre-v0.5 popover daemons and extra Automation buttons.</p>
+<p>Upgrade to <code>ansysem-agent-bridge==0.6.0a5</code> (with <code>--include-deps</code>) and re-run <code>ansysem-agent context-addin install --personal-lib &lt;path&gt;</code>; it automatically removes obsolete pre-v0.5 popover daemons and extra Automation buttons.</p>
 </details>
 
 - **Guides**: [Capability & Version Matrix](docs/CAPABILITY_MATRIX.md) · [AEDT Context Guide (`Copy for AI`)](docs/CONTEXT_GUIDE.md) · [`eda.context-ref/v1` Schema](docs/schemas/eda-context-ref-v1.schema.json) · [Changelog](CHANGELOG.md)

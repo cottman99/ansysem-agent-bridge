@@ -139,6 +139,79 @@ def test_p0_1_tree_item_resolves_clicked_item_via_uia_and_marks_unresolved_when_
 # --- P0-2: Never call SetActiveEditor; detect Report/Tree focus and Circuit SchematicEditor ---
 
 
+def test_x11_modeler_checks_active_window_class_and_pid(monkeypatch):
+    from ansysem_agent_bridge.aedt_addin_assets import native_selection as ns
+
+    title = "Ansys Electronics Desktop 2026 R1 - P - D - 3D Modeler"
+    root = "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x80004f, 0x0"
+    props = (
+        f'WM_CLASS(STRING) = "ansysedt", "Electronics Desktop"\nWM_NAME(COMPOUND_TEXT) = "{title}"'
+    )
+    monkeypatch.setattr(ns, "_xprop", lambda args: root if args.startswith("-root") else props)
+    assert ns._x11_aedt_title(4242) == title
+    props += "\n_NET_WM_PID(CARDINAL) = 4243"
+    assert not ns._x11_aedt_title(4242)
+    props = props.replace("ansysedt", "other")
+    assert not ns._x11_aedt_title(4243)
+    root = "_NET_ACTIVE_WINDOW: not found"
+    assert not ns._x11_aedt_title(4243)
+
+
+def test_clipboard_owner_gets_bundled_tcl_without_changing_parent(monkeypatch):
+    import io
+    import select
+
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/extra")
+    monkeypatch.setattr(aedt_context_tool.shutil, "which", lambda name: None)
+    proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("ready\n"))
+    kwargs = {}
+
+    def start(cmd, **options):
+        kwargs.update(options)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(select, "select", lambda *args: ([proc.stdout], [], []))
+    aedt_context_tool._copy_posix_clipboard("HFSS · 微带线")
+    library = str(Path(sys.base_prefix) / "lib")
+    assert kwargs["env"]["LD_LIBRARY_PATH"] == library + os.pathsep + "/extra"
+    assert os.environ["LD_LIBRARY_PATH"] == "/extra"
+
+
+def test_hfss_without_get_active_editor_only_reuses_verified_modeler(monkeypatch):
+    desk, _, design = _make_fake_desktop()
+    del design.GetActiveEditor
+    calls = []
+
+    def child(name):
+        calls.append(name)
+        return SimpleNamespace(GetSelections=lambda: ["L3"])
+
+    design.GetChildObject = child
+    process = SimpleNamespace(MainWindowTitle="")
+    diagnostics = types.ModuleType("System.Diagnostics")
+    diagnostics.Process = SimpleNamespace(
+        GetProcessById=lambda pid: process if pid == 4242 else None
+    )
+    monkeypatch.setitem(sys.modules, "System.Diagnostics", diagnostics)
+    prefix = "Ansys Electronics Desktop 2026 R1 - PatchAnt - HFSSDesign1 - "
+    assert capture(desk, "auto", _uia_probe=lambda pid: None)["scope"] == "design"
+    process.MainWindowTitle = prefix + "XY Plot 1"
+    assert capture(desk, "auto", _uia_probe=lambda pid: None)["scope"] == "design"
+    process.MainWindowTitle = prefix + "3D Modeler - [PatchAnt - Other - Modeler]"
+    assert capture(desk, "auto", _uia_probe=lambda pid: None)["scope"] == "design"
+    process.MainWindowTitle = prefix + "3D Modeler - [PatchAnt - HFSSDesign1 - Modeler]"
+    report = {"focused_name": "XY Plot 1", "focused_type": "ControlType.Pane"}
+    assert capture(desk, "auto", _uia_probe=lambda pid: report)["scope"] == "design"
+    assert "3D Modeler" not in calls
+    calls.clear()
+    snap = capture(desk, "auto", _uia_probe=lambda pid: None)
+    assert calls == ["3D Modeler"]
+    assert snap["scope"] == "selection"
+    assert snap["selection"]["objects"] == ["L3"]
+
+
 def test_p0_2_never_mutates_active_editor_and_blocks_stale_3d_selection_on_report_or_tree() -> None:
     # 1. Active editor is a Report without GetSelections -> never calls SetActiveEditor
     report_ed = SimpleNamespace(GetEditorName=lambda: "XY Plot 1")
