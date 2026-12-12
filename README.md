@@ -81,6 +81,8 @@ flowchart LR
 
 ### Option A — Single Workstation (AI Client + AEDT on One Machine)
 
+If pipx reports an incompatible uv version, set `$env:PIPX_DEFAULT_BACKEND='pip'` in this PowerShell session and retry.
+
 ```console
 # 1. Install ansysem-agent-bridge + eda-runtime CLI together (Protocol v2)
 pipx install --include-deps "ansysem-agent-bridge==0.6.0a5"
