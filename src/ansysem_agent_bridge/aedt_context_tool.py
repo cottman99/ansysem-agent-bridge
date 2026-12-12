@@ -730,8 +730,15 @@ def _copy_posix_clipboard(text: str, *, html: str | None = None) -> None:
         import select
 
         envelope = json.dumps({"text": text, "html": html}, ensure_ascii=False)
+        # The fast AEDT launcher strips the vendor's LD_LIBRARY_PATH and
+        # skips bootstrap. Restore Python's bundled Tcl/Tk only for the owner.
+        owner_env = os.environ.copy()
+        library = str(Path(sys.base_prefix) / "lib")
+        existing = owner_env.get("LD_LIBRARY_PATH", "")
+        owner_env["LD_LIBRARY_PATH"] = library + (os.pathsep + existing if existing else "")
         process = subprocess.Popen(
             [sys.executable, "-m", "ansysem_agent_bridge.clipboard_owner", "--json"],
+            env=owner_env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

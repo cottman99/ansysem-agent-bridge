@@ -141,3 +141,25 @@ def test_additive_menus_preserve_customization_and_use_copy_for_ai_label(tmp_pat
     assert context_menu.status(reinstalled)["status"] == "ready"
     marker = json.loads((menu_xml.parent / context_menu.MARKER).read_text(encoding="utf-8"))
     assert marker["previous"] == "UserMenu"
+
+
+@pytest.mark.parametrize("parent", ["Report_B", "Deleted"])
+def test_report_leaf_does_not_override_conflicting_parent(desktop, parent):
+    design = desktop.GetActiveProject().GetActiveDesign()
+    design.children["Results"] = Node(
+        {"Report_A": Node({"S11": Node()}), "Report_B": Node({"S21": Node()})}
+    )
+
+    def choose(*tail):
+        return capture(
+            desktop,
+            "tree:Results/Item/Item",
+            _uia_probe=lambda pid: {
+                "focused_type": "ControlType.TreeItem",
+                "tree_chain": ["工程", "设计", "Results", *tail],
+            },
+        )
+
+    assert choose(parent, "S11")["branch_item_unresolved"]
+    assert choose("Report_A", "S11")["selection"]["path"][-2:] == ["Report_A", "S11"]
+    assert choose("S11")["selection"]["path"][-2:] == ["Report_A", "S11"]

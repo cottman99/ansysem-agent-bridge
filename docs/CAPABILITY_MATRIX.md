@@ -1,4 +1,4 @@
-# AnsysEM Agent Bridge — Capability, Version & Boundary Matrix (`v0.6.0a4`)
+# AnsysEM Agent Bridge — Capability, Version & Boundary Matrix (`v0.6.0a5`)
 
 This document is the single source of truth for **Ansys Electronics Desktop (AEDT)** capabilities, version/OS coverage, `Copy for AI` surface precision, and confirmed vendor API boundaries. It is updated as AEDT versions and bridge capabilities evolve.
 
@@ -25,7 +25,7 @@ This document is the single source of truth for **Ansys Electronics Desktop (AED
 
 | AEDT Window / Surface | Supported Entry Points | Windows Precision | Linux Precision | Notes |
 | :--- | :--- | :---: | :---: | :--- |
-| **3D Modeler Canvas (HFSS, Maxwell, Q3D, Icepak)** | **Automation tab `Copy for AI` button** | ✅ Verified | ✅ Verified | Captures selected objects/faces/edges (`GetSelections`); canvas native right-click is a Vendor Limit (see Section 4) |
+| **3D Modeler Canvas (HFSS, Maxwell, Q3D, Icepak)** | **Automation tab `Copy for AI` button** | ✅ Verified | ✅ Verified | HFSS 2026 R1 uses a read-only Modeler child when GetActiveEditor is unavailable. Linux requires /usr/bin/xprop and an active X11 window for this fallback. The verified Linux case is a selected solid; canvas native right-click is a Vendor Limit (see Section 4) |
 | **HFSS 3D Layout Canvas** | **Automation tab `Copy for AI` button** | ✅ Verified | ✅ Verified | Captures selected primitives/vias/ports/components |
 | **Project Manager Tree — Project / Design / Folder Nodes** | **Tree right-click `Copy for AI`** | ✅ Verified | ✅ Verified | Exact project, design, and branch binding |
 | **Project Manager Tree — Leaf `/Item` Nodes (Port, Setup, Report, Trace)** | **Tree right-click `Copy for AI`** | ✅ Verified | 🟡 Partial / Degraded | Windows resolves exact clicked leaf via `.NET UIAutomationClient`; Linux returns sibling `branch_items[]` with `branch_item_unresolved: true` |

@@ -247,7 +247,8 @@ def test_fix1_ironpython_uses_dotnet_utf8_on_posix_and_cleans_up_on_timeout(
     for stripped in ("LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "TKPATH"):
         assert stripped not in psi.EnvironmentVariables
     assert events["proc"].disposed is True
-    assert any("微带线_001" in m for sev, m in msgs_ok if sev == 0)
+    # MainWin may abort on Unicode status messages even with UTF-8 stdout.
+    assert any("Copied to clipboard." in m and m.isascii() for sev, m in msgs_ok if sev == 0)
     assert all(not Path(p).exists() for p in created_snaps)
 
     # 1b. POSIX IronPython timeout kills child, disposes handle, and cleans up snapshot file
