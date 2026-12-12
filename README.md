@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Click <em>Copy for AI</em> in Ansys AEDT (Project Manager right-click or Automation tab, ~15–50 ms, zero popups), paste one short <code>eda://c/…</code> link, and inspect, live-patch with Undo, or run standalone 3D HFSS &amp; HFSS 3D Layout solves directly in-place or on an opt-in isolated copy.</strong>
+  <strong>Click <em>Copy for AI</em> in Ansys AEDT (Project Manager right-click or Automation tab, zero popups), paste one short <code>eda://c/…</code> link, and inspect, live-patch with Undo, or run standalone 3D HFSS &amp; HFSS 3D Layout solves directly in-place or on an opt-in isolated copy.</strong>
 </p>
 
 <p align="center">
@@ -30,12 +30,12 @@ Paired with [EDA Bridge Runtime](https://github.com/cottman99/eda-bridge-runtime
 
 ```mermaid
 flowchart LR
-    A["1. Select in HFSS / 3D Layout\nCopy for AI (Automation / Tree, 15-50 ms)"] -->|"IronPython-first JSON +\n[HFSS@host · Design · Port1](eda://c/9b4e10)"| B["2. Paste or @ in Any AI Client\nMix remote HFSS + local ADS freely"]
+    A["1. Select in HFSS / 3D Layout\nCopy for AI (Automation / Tree)"] -->|"IronPython-first JSON +\n[HFSS@host · Design · Port1](eda://c/9b4e10)"| B["2. Paste or @ in Any AI Client\nMix remote HFSS + local ADS freely"]
     B -->|"Protocol v2\nFast Lane + Exec Lane"| C["3. Exact (pid, port) & Copy-Solve\neda.inspect / eda.live_patch / eda.copy_solve"]
     C --> D["Standalone 3D .aedt & .aedt+.aedb\nLive .prof Progress + PID-Tree Cancel\nLocal Version-Matched AEDT Docs"]
 ```
 
-- **Instant IronPython-first `Copy for AI` (~15–50 ms)**: Zero `ansys.aedt.core` cold import, zero `.aedb` hashing (stat-only `mtime`/`size` revision), zero modal dialogs, and zero view switching. Canvas object/sub-object selections copy from the **Automation tab** button; Project Manager tree right-click resolves the focused `/Item` on Windows when UI Automation focus is available and otherwise returns the parent branch's `branch_items` with explicit `branch_item_unresolved: true`.
+- **Instant IronPython-first `Copy for AI`**: Zero `ansys.aedt.core` cold import, zero `.aedb` hashing (stat-only `mtime`/`size` revision), zero modal dialogs, and zero view switching. Canvas object/sub-object selections copy from the **Automation tab** button; Project Manager tree right-click resolves the focused `/Item` on Windows when UI Automation focus is available and otherwise returns the parent branch's `branch_items` with explicit `branch_item_unresolved: true`.
 - **One Automation button + guarded right-click menu**: Additive `RightClickMenu.xml` cloning (with `<UseProjectWindowSelectionContext>true</UseProjectWindowSelectionContext>`, covering HFSS, HFSS 3D Layout, Circuit, Maxwell, Q3D, and Icepak), AEDT's **100-entry custom-menu safety guard**, offline `--aedt-root` staging, and automatic **stale-artifact pruning** on upgrade.
 - **Works cleanly across all 11 AI clients (zero-daemon dual clipboard)**: Copies `[HFSS@host · Design · Object](mcp-resource://eda-bridge-runtime/eda%3A%2F%2Fc%2F<id>)` alongside a fallback-preserving companion `CF_HTML` span on Windows (opt-out via `EDA_COPY_HTML=0`, configurable via `EDA_COPY_LINK_FORMAT=mcp-resource|eda|at`). **Codex Desktop & VS Code** turn local AEDT/`/ui` `Ctrl+V` and **`@` → `EDA Bridge Runtime`** into clickable native cards; **DeepSeek Harness** turns both **`@`** and **`Ctrl+V` paste** into blue inline chips everywhere; **Claude / Gemini / OpenCode / VS Code Chat** discover live **MCP Resources** automatically.
 
@@ -84,11 +84,12 @@ flowchart LR
 ```console
 # 1. Install ansysem-agent-bridge + eda-runtime CLI together (Protocol v2)
 pipx install --include-deps "ansysem-agent-bridge==0.6.0a5"
+pipx inject ansysem-agent-bridge "pyaedt==1.4.0"
 # Linux HFSS 2026 R1 selection fallback needs /usr/bin/xprop and a focused X11 window.
 
 # 2. Pin your exact AEDT installation (never silently picks an unintended version)
 ansysem-agent --pretty setup \
-  --aedt-root /opt/ansys/v261 \
+  --aedt-root /opt/ansys/v261/AnsysEM \
   --version 2026.1 \
   --personal-lib /path/to/your/AEDT/PersonalLib \
   --docs-root /path/to/private/local/docs
@@ -106,7 +107,7 @@ Expected green check from `eda-runtime doctor --probe`:
 
 ### Option B — Laptop AI Client (Windows / macOS / Linux) + Remote Linux AEDT Server (SSH)
 
-1. **On the remote Linux AEDT server**: install `pipx install "ansysem-agent-bridge==0.6.0a5"` and run `ansysem-agent --pretty setup ...` (pass `--skip-context-addin` on headless compute nodes).
+1. **On the remote Linux AEDT server**: install `pipx install "ansysem-agent-bridge==0.6.0a5"` → `pipx inject ansysem-agent-bridge "pyaedt==1.4.0"` and run `ansysem-agent --pretty setup ...` (pass `--skip-context-addin` on headless compute nodes).
 2. **On your laptop**: install `eda-bridge-runtime` and `ansysem-agent-bridge` in the same Python environment (so `connect` can bundle the SSH Worker Kernel) and provision in one command:
 
 ```console
