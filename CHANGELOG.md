@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0a6 - 2026-12-12
+
+- Include the PyAEDT dependency setup and Windows pipx instructions alongside the HFSS 2026 R1 Modeler fix.
+
 ## 0.6.0a5 - 2026-12-12
 
 - Copy selected HFSS objects from the active 3D Modeler in AEDT 2026 R1. Linux clipboard handling now locates bundled Tcl/Tk, and a conflicting report path stays unresolved.
