@@ -1,4 +1,4 @@
-# AnsysEM Agent Bridge — Capability, Version & Boundary Matrix (`v0.6.0a5`)
+# AnsysEM Agent Bridge — Capability, Version & Boundary Matrix (`v0.6.0a6`)
 
 This document is the single source of truth for **Ansys Electronics Desktop (AEDT)** capabilities, version/OS coverage, `Copy for AI` surface precision, and confirmed vendor API boundaries. It is updated as AEDT versions and bridge capabilities evolve.
 
