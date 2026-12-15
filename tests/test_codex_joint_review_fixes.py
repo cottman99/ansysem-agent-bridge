@@ -765,6 +765,24 @@ def test_fix8_menu_installer_aedt_root_precedence_upgrade_rollback_and_clean_uni
 # --- 9. Linux $HOME PyAEDT pkgutil.iter_modules hang guard ---
 
 
+def test_ssh_login_cwd_with_isolated_home(tmp_path, monkeypatch):
+    from ansysem_agent_bridge import config
+
+    login, private = tmp_path / "login", tmp_path / "private"
+    login.mkdir()
+    private.mkdir()
+    monkeypatch.setattr(config, "_is_windows", lambda: False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: private))
+    monkeypatch.setattr(os, "getuid", lambda: 123, raising=False)
+    record = types.SimpleNamespace(pw_dir=str(login))
+    monkeypatch.setitem(sys.modules, "pwd", types.SimpleNamespace(getpwuid=lambda _: record))
+    monkeypatch.chdir(login)
+    monkeypatch.setattr(sys, "path", [str(login), str(private), str(tmp_path)])
+    assert config.avoid_home_cwd_for_pyaedt()
+    assert Path.cwd().resolve() == Path(tempfile.gettempdir()).resolve()
+    assert sys.path == [str(tmp_path)]
+
+
 def test_fix9_avoid_home_cwd_for_pyaedt_protects_context_addin_and_cli(
     tmp_path: Path, monkeypatch
 ) -> None:

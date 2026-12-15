@@ -1878,6 +1878,14 @@ finally:
     # --- 13 Canonical Operations ---
 
     def op_bridge_info(self, request: RequestV2) -> dict[str, Any]:
+        from importlib import metadata
+
+        try:
+            dist = metadata.distribution("pyaedt")
+            ready = dist.locate_file("ansys/aedt/core/__init__.py").is_file()
+            version = dist.version
+        except metadata.PackageNotFoundError:
+            ready, version = False, None
         target = self._hydrate_target(request.target)
         installs = discover_installations()
         eda_versions = sorted({inst.version for inst in installs if inst.version})
@@ -1952,6 +1960,15 @@ finally:
 
         data: dict[str, Any] = {
             "bridge": BRIDGE_NAME,
+            "pyaedt": {
+                "available": ready,
+                "version": version,
+                "python": sys.executable,
+                "hint": None
+                if ready
+                else "Run pipx inject ansysem-agent-bridge pyaedt==1.4.0 and reconnect "
+                "with --remote-python pointing to the pipx venv Python.",
+            },
             "bridge_version": __version__,
             "eda": "ansysem",
             "eda_versions": eda_versions,
