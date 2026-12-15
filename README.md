@@ -113,7 +113,7 @@ Expected green check from `eda-runtime doctor --probe`:
 2. **On your laptop**: install `eda-bridge-runtime` and `ansysem-agent-bridge` in the same Python environment (so `connect` can bundle the SSH Worker Kernel) and provision in one command:
 
 ```console
-python -m pip install "eda-bridge-runtime==0.6.0a7" "ansysem-agent-bridge==0.6.0a7"
+python -m pip install "eda-bridge-runtime==0.6.0a7.post1" "ansysem-agent-bridge==0.6.0a7"
 eda-runtime connect --ssh user@aedt-server
 eda-runtime doctor --probe
 # Optional: local /ui console, Streamable HTTP /mcp, and opt-in SSH clipboard mirroring
