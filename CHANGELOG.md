@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0a7 - 2026-12-15
+
+- Read the selected HFSS object using the interpreter with PyAEDT. The connection probe reports package availability separately from the active AEDT session. Isolated SSH sessions skip the login directory during module discovery.
+
 ## 0.6.0a6 - 2026-12-12
 
 - Include the PyAEDT dependency setup and Windows pipx instructions alongside the HFSS 2026 R1 Modeler fix.

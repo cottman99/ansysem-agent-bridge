@@ -17,12 +17,19 @@ def avoid_home_cwd_for_pyaedt() -> bool:
     if _is_windows():
         return False
     try:
-        home = Path.home().resolve()
+        homes = {Path.home().resolve()}
     except (OSError, RuntimeError):
         return False
+    # SSH may start in the login directory even with an isolated HOME.
+    try:
+        import pwd
+
+        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+    except (ImportError, AttributeError, KeyError, OSError, RuntimeError):
+        pass
     moved = False
     try:
-        if Path.cwd().resolve() == home:
+        if Path.cwd().resolve() in homes:
             os.chdir(tempfile.gettempdir())
             moved = True
     except OSError:
@@ -32,7 +39,7 @@ def avoid_home_cwd_for_pyaedt() -> bool:
     for entry in sys.path:
         if entry:
             try:
-                if Path(entry).resolve() == home:
+                if Path(entry).resolve() in homes:
                     removed_sys_path = True
                     continue
             except OSError:
