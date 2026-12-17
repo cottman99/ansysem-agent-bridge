@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0a8 - 2026-12-17
+
+- Select a 3D object with the Automation button or use the project tree menu. The Windows and Linux setup guides now install Runtime 0.6.0a8.
+
 ## 0.6.0a7 - 2026-12-15
 
 - Read the selected HFSS object using the interpreter with PyAEDT. The connection probe reports package availability separately from the active AEDT session. Isolated SSH sessions skip the login directory during module discovery.
